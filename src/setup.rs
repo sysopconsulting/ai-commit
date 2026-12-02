@@ -28,7 +28,13 @@ pub async fn run() -> Result<()> {
         Some(url) if provider == current.provider => url.clone(),
         _ => default_url.to_string(),
     };
-    let api_url = ask(&stdin, "API URL", &url_default)?;
+    let api_url = loop {
+        let answer = ask(&stdin, "API URL", &url_default)?;
+        match config::validate_url(&answer) {
+            Ok(()) => break answer,
+            Err(e) => eprintln!("  {e}"),
+        }
+    };
 
     // 3. API key (OpenAI-compatible only), read without echo.
     let api_key = if provider == "openai" {

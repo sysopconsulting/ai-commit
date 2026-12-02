@@ -234,6 +234,9 @@ fn validate(cfg: Config) -> Result<Config> {
     {
         bail!("num_ctx must be at least 512");
     }
+    if let Some(url) = &cfg.api_url {
+        validate_url(url)?;
+    }
     if cfg.model.trim().is_empty() {
         bail!("model must not be empty");
     }
@@ -242,6 +245,18 @@ fn validate(cfg: Config) -> Result<Config> {
     }
 
     Ok(cfg)
+}
+
+/// An API URL must be an absolute http(s) URL with a host.
+pub fn validate_url(url: &str) -> Result<()> {
+    let url = url.trim();
+    let rest = url
+        .strip_prefix("http://")
+        .or_else(|| url.strip_prefix("https://"));
+    match rest {
+        Some(r) if !r.is_empty() && !r.starts_with('/') => Ok(()),
+        _ => bail!("api_url must start with http:// or https:// and name a host, got \"{url}\""),
+    }
 }
 
 fn read_table(path: &Path) -> Result<toml::Table> {
@@ -710,6 +725,14 @@ mod tests {
             },
             Config {
                 exclude: vec![" ".into()],
+                ..Config::default()
+            },
+            Config {
+                api_url: Some("ollama".into()),
+                ..Config::default()
+            },
+            Config {
+                api_url: Some("http://".into()),
                 ..Config::default()
             },
         ];
