@@ -19,7 +19,7 @@ set -uo pipefail
 
 SRC=$(git rev-parse --show-toplevel)
 ACM="$SRC/target/release/acm"
-MODEL=${1:-qwen3-coder:30b}
+MODEL=${1:-qwen3.6:35b-a3b-coding}
 
 [ -x "$ACM" ] || { echo "build first: cargo build --release" >&2; exit 2; }
 
