@@ -82,22 +82,15 @@ pub fn uninstall() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::process::Command;
+    use crate::testutil::{git, init_repo as init_committed_repo};
     use std::sync::Mutex;
-    use tempfile::{TempDir, tempdir};
+    use tempfile::tempdir;
 
     // Tests that change the process-wide current directory must not run concurrently.
     static CWD_LOCK: Mutex<()> = Mutex::new(());
 
-    /// Create an isolated git repo via `git init -b main`.
-    fn init_repo() -> TempDir {
-        let dir = tempdir().expect("failed to create temp dir");
-        Command::new("git")
-            .args(["init", "-b", "main"])
-            .current_dir(dir.path())
-            .output()
-            .expect("git init failed");
-        dir
+    fn init_repo() -> tempfile::TempDir {
+        init_committed_repo()
     }
 
     #[test]
@@ -193,53 +186,28 @@ mod tests {
         let _guard = CWD_LOCK.lock().unwrap();
         let dir = init_repo();
         let path = dir.path();
-        std::env::set_current_dir(path).unwrap();
-        std::fs::write(path.join("README.md"), "# Test\n").unwrap();
-        Command::new("git")
-            .args(["add", "README.md"])
-            .current_dir(path)
-            .output()
-            .unwrap();
-        Command::new("git")
-            .args(["commit", "-m", "init"])
-            .current_dir(path)
-            .env("GIT_AUTHOR_NAME", "Test User")
-            .env("GIT_AUTHOR_EMAIL", "test@example.com")
-            .env("GIT_COMMITTER_NAME", "Test User")
-            .env("GIT_COMMITTER_EMAIL", "test@example.com")
-            .output()
-            .unwrap();
-
         let worktree = tempdir().expect("failed to create worktree parent");
         let worktree_path = worktree.path().join("linked");
-        let output = Command::new("git")
-            .args([
+        git(
+            path,
+            &[
                 "worktree",
                 "add",
                 "--detach",
                 worktree_path.to_str().unwrap(),
                 "HEAD",
-            ])
-            .current_dir(path)
-            .output()
-            .expect("git worktree add failed");
-        assert!(
-            output.status.success(),
-            "git worktree add failed: {}",
-            String::from_utf8_lossy(&output.stderr)
+            ],
         );
 
         std::env::set_current_dir(&worktree_path).unwrap();
         install().expect("install should work inside linked worktree");
 
-        let hook_path = Command::new("git")
-            .args(["rev-parse", "--git-path", "hooks/prepare-commit-msg"])
-            .current_dir(&worktree_path)
-            .output()
-            .unwrap();
-        let hook_path = String::from_utf8_lossy(&hook_path.stdout)
-            .trim()
-            .to_string();
+        let hook_path = git(
+            &worktree_path,
+            &["rev-parse", "--git-path", "hooks/prepare-commit-msg"],
+        )
+        .trim()
+        .to_string();
         assert!(std::path::Path::new(&hook_path).exists());
     }
 }

@@ -13,6 +13,9 @@ pub mod setup;
 pub mod token;
 pub mod ui;
 
+#[cfg(test)]
+mod testutil;
+
 #[derive(Parser)]
 #[command(name = "acm", about = "AI commit message generator", version)]
 struct Cli {
@@ -58,12 +61,6 @@ mod cli_tests {
     }
 
     #[test]
-    fn hook_flow_does_not_offer_to_stage_unstaged_changes() {
-        assert!(!should_offer_stage_when_no_staged(true));
-        assert!(should_offer_stage_when_no_staged(false));
-    }
-
-    #[test]
     fn unchanged_streamed_message_is_not_printed_again_on_a_terminal() {
         assert!(!should_print_final_to_stdout(
             true,
@@ -90,6 +87,13 @@ mod cli_tests {
             "feat: add x",
             "feat: add x"
         ));
+    }
+
+    #[test]
+    fn diff_budget_subtracts_the_fixed_prompt_parts() {
+        let system = "x".repeat(3200); // 1000 tokens
+        assert_eq!(diff_budget(4096, &[&system]), 4096 - 1000 - 32);
+        assert_eq!(diff_budget(600, &[&system]), MIN_DIFF_BUDGET);
     }
 
     #[test]
@@ -153,10 +157,6 @@ fn should_show_diff_before_generation(yes: bool, dry_run: bool, hook: bool) -> b
     !yes && !dry_run && !hook
 }
 
-fn should_offer_stage_when_no_staged(hook: bool) -> bool {
-    !hook
-}
-
 /// stdout carries the machine-readable result; the live stream goes to stderr.
 ///
 /// When stdout is not a terminal (piped, redirected, captured by a script) the
@@ -165,6 +165,20 @@ fn should_offer_stage_when_no_staged(hook: bool) -> bool {
 /// is reprinted only when cleaning actually changed it.
 fn should_print_final_to_stdout(stdout_is_terminal: bool, displayed: &str, cleaned: &str) -> bool {
     !stdout_is_terminal || cleaned != displayed.trim()
+}
+
+/// Smallest diff budget worth sending; context-length retries stop here.
+const MIN_DIFF_BUDGET: usize = 256;
+
+/// Tokens left for the diff once the fixed prompt parts are paid for.
+/// `max_input_tokens` budgets the whole prompt, not just the diff.
+fn diff_budget(max_input_tokens: usize, fixed_parts: &[&str]) -> usize {
+    let fixed: usize = fixed_parts.iter().map(|p| token::estimate_tokens(p)).sum();
+    // Message framing and the blank-line joins.
+    let overhead = 32;
+    max_input_tokens
+        .saturating_sub(fixed + overhead)
+        .max(MIN_DIFF_BUDGET)
 }
 
 fn validate_generated_message(message: &str) -> Result<()> {
@@ -197,36 +211,52 @@ async fn generate(cli: &Cli) -> Result<()> {
     let repo = git::repo_root()?;
 
     // If nothing staged, offer to stage all changes
-    let files = match git::staged_files(&repo) {
-        Ok(f) => f,
-        Err(_) if cli.hook.is_some() => return Ok(()),
-        Err(_)
-            if should_offer_stage_when_no_staged(cli.hook.is_some())
-                && git::has_unstaged_changes(&repo) =>
-        {
-            eprintln!("  No staged changes, but unstaged changes detected.");
-            if let Ok(stat) = git::unstaged_stat(&repo) {
-                ui::print_unstaged_stat(&stat);
-            }
-            if cli.yes || ui::prompt_stage()? {
-                git::stage_all(&repo)?;
-                git::staged_files(&repo)?
-            } else {
-                anyhow::bail!("no staged changes. Stage files with \"git add\" first.");
-            }
+    let mut files = git::staged_files(&repo)?;
+    if files.is_empty() {
+        if cli.hook.is_some() {
+            return Ok(());
         }
-        Err(e) => return Err(e),
-    };
+        if !git::has_unstaged_changes(&repo) {
+            anyhow::bail!("nothing to commit");
+        }
+        eprintln!("  No staged changes, but unstaged changes detected.");
+        if let Ok(stat) = git::unstaged_stat(&repo) {
+            ui::print_unstaged_stat(&stat);
+        }
+        if cli.yes || ui::prompt_stage()? {
+            git::stage_all(&repo)?;
+            files = git::staged_files(&repo)?;
+        } else {
+            anyhow::bail!("no staged changes. Stage files with \"git add\" first.");
+        }
+    }
     let (file_count, ins, del) = git::staged_summary(&repo)?;
 
     if !cli.dry_run && cli.hook.is_none() {
         ui::print_summary(file_count, ins, del);
     }
 
+    let staged = git::load_staged(&repo, &cfg.exclude)?;
+    let secrets = staged.withheld_paths(git::WITHHELD_SECRET);
+    if !secrets.is_empty() {
+        eprintln!(
+            "  warning: staged files look like secrets; their content is not sent to the model: {}",
+            secrets.join(", ")
+        );
+    }
+
     let detected_scope = scope::detect_scope(&files);
     let system_prompt = prompt::build_system_prompt(&cfg, detected_scope.as_deref());
     let trailing_instruction = prompt::build_trailing_instruction(&cfg, detected_scope.as_deref());
-    let (initial_diff, initial_mode) = diff::fit_diff(&repo, cfg.max_input_tokens, &cfg.diff_mode)?;
+    let mut forced = diff::forced_mode(&cfg.diff_mode);
+    let mut budget = diff_budget(
+        cfg.max_input_tokens,
+        &[
+            &system_prompt,
+            &trailing_instruction,
+            cli.context.as_deref().unwrap_or_default(),
+        ],
+    );
 
     let provider = llm::Provider::from_config(&cfg)?;
 
@@ -234,12 +264,11 @@ async fn generate(cli: &Cli) -> Result<()> {
         git::show_staged_diff_paged(&repo)?;
     }
 
-    let mut current_diff = initial_diff;
-    let mut current_mode = initial_mode;
     let show_thinking = !cli.yes && !cli.dry_run && cli.hook.is_none();
 
     loop {
-        let mut user_content = current_diff.clone();
+        let (current_diff, _mode) = diff::fit(&staged, budget, forced);
+        let mut user_content = current_diff;
         if let Some(ctx) = &cli.context {
             user_content = format!("Context: {ctx}\n\n{user_content}");
         }
@@ -260,25 +289,16 @@ async fn generate(cli: &Cli) -> Result<()> {
             },
         ];
 
-        let stream_result = provider.chat_stream(messages).await;
-        let mut stream = match stream_result {
+        let mut stream = match provider.chat_stream(messages).await {
             Ok(s) => s,
             Err(e) => {
-                let msg = e.to_string().to_lowercase();
-                let is_context_error = msg.contains("context")
-                    || msg.contains("too long")
-                    || msg.contains("maximum")
-                    || msg.contains("token");
-                // The mode ladder is finite (full → compact → budgeted →
-                // stat → None) and get_forced_diff returns the mode it
-                // ACTUALLY produced, so this always terminates.
-                if is_context_error
-                    && let Some(smaller_mode) = diff::next_smaller_mode(current_mode)
+                // Halving the budget always terminates: below the floor the
+                // error is returned.
+                if llm::is_context_length_error(&format!("{e:#}")) && budget / 2 >= MIN_DIFF_BUDGET
                 {
-                    let (smaller_diff, actual_mode) =
-                        diff::get_forced_diff(&repo, smaller_mode, cfg.max_input_tokens)?;
-                    current_diff = smaller_diff;
-                    current_mode = actual_mode;
+                    eprintln!("  prompt too long for the model; retrying with a smaller diff");
+                    budget /= 2;
+                    forced = None;
                     continue;
                 }
                 return Err(e);

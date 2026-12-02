@@ -1,8 +1,6 @@
-use anyhow::Result;
 use std::fmt;
-use std::path::Path;
 
-use crate::git;
+use crate::git::{FileChange, Staged};
 use crate::token;
 
 // ---------------------------------------------------------------------------
@@ -42,14 +40,84 @@ impl std::str::FromStr for DiffMode {
     }
 }
 
-/// Get the next smaller diff mode for retry on context-length error.
-pub fn next_smaller_mode(mode: DiffMode) -> Option<DiffMode> {
-    match mode {
-        DiffMode::Full => Some(DiffMode::Compact),
-        DiffMode::Compact => Some(DiffMode::Budgeted),
-        DiffMode::Budgeted => Some(DiffMode::Stat),
-        DiffMode::Stat => None,
+/// `diff_mode` config value → forced mode (`None` for `auto`).
+pub fn forced_mode(config_value: &str) -> Option<DiffMode> {
+    config_value.parse().ok()
+}
+
+// ---------------------------------------------------------------------------
+// Stat header
+// ---------------------------------------------------------------------------
+
+/// Ranked file list. The summary line comes first so truncation (which cuts
+/// from the end) drops the least relevant files, never the totals.
+pub fn stat_text(staged: &Staged) -> String {
+    let files = &staged.files;
+    if files.is_empty() {
+        return String::new();
     }
+    let names: Vec<String> = files
+        .iter()
+        .map(|f| match &f.old_path {
+            Some(old) => format!("{old} => {}", f.path),
+            None => f.path.clone(),
+        })
+        .collect();
+    let name_w = names.iter().map(|n| n.chars().count()).max().unwrap_or(0);
+    let total_w = files
+        .iter()
+        .map(|f| f.lines_changed().to_string().len())
+        .max()
+        .unwrap_or(1);
+    let tot_ins: usize = files.iter().map(|f| f.added).sum();
+    let tot_del: usize = files.iter().map(|f| f.removed).sum();
+
+    let mut out = format!(
+        " {} file{} changed, {} insertion{}(+), {} deletion{}(-)\n",
+        files.len(),
+        if files.len() == 1 { "" } else { "s" },
+        tot_ins,
+        if tot_ins == 1 { "" } else { "s" },
+        tot_del,
+        if tot_del == 1 { "" } else { "s" },
+    );
+    for (f, name) in files.iter().zip(&names) {
+        let total = f.lines_changed();
+        let mut marker = String::new();
+        if f.is_low_signal() {
+            marker.push_str(" (low-signal)");
+        }
+        if f.withheld.is_some() {
+            marker.push_str(" (withheld)");
+        }
+        let pad = name_w - name.chars().count();
+        out.push_str(&format!(
+            " {name}{:pad$} | {total:>total_w$}  (+{} -{}){marker}\n",
+            "", f.added, f.removed
+        ));
+    }
+    out.trim_end().to_string()
+}
+
+/// Wrap a diff body with a ranked stat header so the model always sees the
+/// list of changed files (even if the body gets truncated downstream).
+pub fn format_with_stat_header(stat: &str, diff_body: &str) -> String {
+    if stat.is_empty() {
+        return diff_body.to_string();
+    }
+    if diff_body.is_empty() {
+        return stat.to_string();
+    }
+    format!(
+        "Files changed (ranked by relevance):\n{stat}\n\n--- diff (most relevant first) ---\n{diff_body}"
+    )
+}
+
+fn stat_only(stat: &str, max_tokens: usize) -> String {
+    token::truncate_to_tokens(
+        &format!("Files changed (ranked by relevance):\n{stat}"),
+        max_tokens,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -69,56 +137,64 @@ fn budgeted_header(stat: &str) -> String {
     )
 }
 
-/// Append one file's diff to `sections`, whole if it fits `cap`, otherwise
-/// truncated with a marker. Returns false (and appends nothing) when even a
-/// truncated section is not worth emitting.
-fn append_section(
-    diff: &str,
-    cap: usize,
-    sections: &mut Vec<String>,
-    remaining: &mut usize,
-) -> bool {
+/// Cost of emitting a section, including its joining newline.
+fn section_cost(diff: &str) -> usize {
+    token::estimate_tokens(diff) + 1
+}
+
+/// Render one file's diff within `cap`: whole if it fits, otherwise truncated
+/// with a marker. `None` when even a truncated section is not worth emitting.
+fn render_section(diff: &str, cap: usize) -> Option<String> {
     if diff.trim().is_empty() {
-        return false;
+        return None;
     }
-    // +1 accounts for the joining newline between sections.
-    let whole_cost = token::estimate_tokens(diff) + 1;
-    if whole_cost <= cap {
-        sections.push(diff.to_string());
-        *remaining = remaining.saturating_sub(whole_cost);
-        return true;
+    if section_cost(diff) <= cap {
+        return Some(diff.to_string());
     }
     let marker_cost = token::estimate_tokens(TRUNCATION_MARKER) + 1;
-    if cap <= marker_cost {
-        return false;
+    if cap <= marker_cost + 1 {
+        return None;
     }
-    let truncated = token::truncate_to_tokens(diff, cap - marker_cost);
+    // -1 for the section's joining newline.
+    let truncated = token::truncate_to_tokens(diff, cap - marker_cost - 1);
     if truncated.trim().is_empty() {
-        return false;
+        return None;
     }
-    let section = format!("{}\n{}", truncated.trim_end(), TRUNCATION_MARKER);
-    *remaining = remaining.saturating_sub(token::estimate_tokens(&section) + 1);
-    sections.push(section);
-    true
+    Some(format!("{}\n{}", truncated.trim_end(), TRUNCATION_MARKER))
+}
+
+/// Water-filling allocation over `order` (indices into `costs`): cheapest
+/// first, each file gets `min(cost, max(FLOOR, remaining / left))`, so small
+/// files are included whole and whatever they do not use flows to the larger
+/// ones. A file that would get less than FLOOR (and less than its cost) gets
+/// nothing.
+fn allocate(order: &[usize], costs: &[usize], remaining: &mut usize, alloc: &mut [usize]) {
+    let mut sorted = order.to_vec();
+    sorted.sort_by_key(|&i| costs[i]);
+    let mut left = sorted.len();
+    for i in sorted {
+        let share = *remaining / left.max(1);
+        let cap = share.max(FLOOR_TOKENS).min(*remaining);
+        let give = costs[i].min(cap);
+        left -= 1;
+        if give < costs[i] && give < FLOOR_TOKENS {
+            continue;
+        }
+        alloc[i] = give;
+        *remaining -= give;
+    }
 }
 
 /// Build a budgeted diff from relevance-ranked per-file compact diffs.
 ///
-/// Two-pass greedy allocation on the exact emitted text:
-/// * Pass 1 — high-signal files, in order, each getting
-///   `min(remaining, max(FLOOR, remaining / files_left))` tokens.
-/// * Pass 2 — low-signal files (lockfiles, generated assets) receive hunks
-///   only from whatever budget is left after every signal file was visited.
-///
-/// Files whose hunks were dropped entirely are counted in a trailing
-/// omission line. Returns `None` when the stat header leaves no usable
-/// budget for any hunks — callers should fall back to stat.
-pub fn build_budgeted(
-    stat: &str,
-    per_file: &[(String, String)],
-    max_tokens: usize,
-) -> Option<String> {
-    if per_file.is_empty() {
+/// High-signal files share the budget first (water-filling, see
+/// [`allocate`]); low-signal files (lockfiles, generated assets) only get
+/// what is left. Sections are emitted in relevance order. Files whose hunks
+/// were dropped entirely are counted in a trailing omission line. Returns
+/// `None` when the stat header leaves no usable budget for any hunks —
+/// callers should fall back to stat.
+pub fn build_budgeted(stat: &str, files: &[FileChange], max_tokens: usize) -> Option<String> {
+    if files.is_empty() {
         return None;
     }
     let header = budgeted_header(stat);
@@ -128,31 +204,33 @@ pub fn build_budgeted(
         return None;
     }
 
-    let (signal, low): (Vec<_>, Vec<_>) = per_file
+    let costs: Vec<usize> = files
         .iter()
-        .partition(|(path, _)| !git::is_low_signal_path(path));
+        .map(|f| {
+            if f.compact.trim().is_empty() {
+                0
+            } else {
+                section_cost(&f.compact)
+            }
+        })
+        .collect();
+    let (low, signal): (Vec<usize>, Vec<usize>) = (0..files.len())
+        .filter(|&i| costs[i] > 0)
+        .partition(|&i| files[i].is_low_signal());
+
+    let mut alloc = vec![0usize; files.len()];
+    allocate(&signal, &costs, &mut remaining, &mut alloc);
+    allocate(&low, &costs, &mut remaining, &mut alloc);
 
     let mut sections: Vec<String> = Vec::new();
     let mut omitted = 0usize;
-
-    for (i, (_, diff)) in signal.iter().enumerate() {
-        if remaining < FLOOR_TOKENS {
-            omitted += 1;
-            continue;
-        }
-        let files_left = signal.len() - i;
-        let cap = remaining.min(FLOOR_TOKENS.max(remaining / files_left));
-        if !append_section(diff, cap, &mut sections, &mut remaining) {
-            omitted += 1;
-        }
-    }
-    for (_, diff) in &low {
-        if remaining < FLOOR_TOKENS {
-            omitted += 1;
-            continue;
-        }
-        if !append_section(diff, remaining, &mut sections, &mut remaining) {
-            omitted += 1;
+    for (i, f) in files.iter().enumerate() {
+        match (alloc[i] > 0)
+            .then(|| render_section(&f.compact, alloc[i]))
+            .flatten()
+        {
+            Some(s) => sections.push(s),
+            None => omitted += 1,
         }
     }
 
@@ -164,114 +242,68 @@ pub fn build_budgeted(
     if omitted > 0 {
         out.push_str(&format!(
             "\n[hunks omitted for {omitted} of {} files — see file list above]",
-            per_file.len()
+            files.len()
         ));
     }
     Some(out)
 }
 
 // ---------------------------------------------------------------------------
-// Git-backed helpers
+// Fitting
 // ---------------------------------------------------------------------------
 
-/// Wrap a diff body with a ranked stat header so the model always sees the
-/// list of changed files (even if the body gets truncated downstream).
-pub fn format_with_stat_header(stat: &str, diff_body: &str) -> String {
-    if stat.is_empty() {
-        return diff_body.to_string();
-    }
-    if diff_body.is_empty() {
-        return stat.to_string();
-    }
-    format!(
-        "Files changed (ranked by relevance):\n{stat}\n\n--- diff (most relevant first) ---\n{diff_body}"
-    )
+fn join_sections<'a>(sections: impl Iterator<Item = &'a str>) -> String {
+    sections
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
-/// Per-file compact (zero-context) diffs in relevance order.
-fn per_file_compact_diffs(repo: &Path) -> Result<Vec<(String, String)>> {
-    let ranked = git::staged_files_ranked(repo)?;
-    let mut out = Vec::with_capacity(ranked.len());
-    for f in ranked {
-        let diff = git::staged_diff_for_files(repo, Some(0), std::slice::from_ref(&f))?;
-        out.push((f, diff));
-    }
-    Ok(out)
-}
+/// Choose the diff text for the prompt.
+///
+/// * `forced = Some(Full | Compact)`: that text, whatever its size.
+/// * `forced = Some(Budgeted)`: budgeted, or truncated stat if not viable.
+/// * `forced = Some(Stat)`: truncated stat.
+/// * `forced = None` (auto): the first of full → compact → budgeted → stat
+///   that fits `max_tokens`.
+///
+/// Returns the text and the mode actually produced.
+pub fn fit(staged: &Staged, max_tokens: usize, forced: Option<DiffMode>) -> (String, DiffMode) {
+    let stat = stat_text(staged);
+    let full = || {
+        format_with_stat_header(
+            &stat,
+            &join_sections(staged.files.iter().map(|f| f.full.as_str())),
+        )
+    };
+    let compact = || {
+        format_with_stat_header(
+            &stat,
+            &join_sections(staged.files.iter().map(|f| f.compact.as_str())),
+        )
+    };
+    let budgeted_or_stat = || match build_budgeted(&stat, &staged.files, max_tokens) {
+        Some(text) => (text, DiffMode::Budgeted),
+        None => (stat_only(&stat, max_tokens), DiffMode::Stat),
+    };
 
-/// Fetch the diff for a specific mode from the git index. Returns the text
-/// and the mode ACTUALLY produced: a forced/retried `Budgeted` that is not
-/// viable within `max_tokens` degrades to (truncated) `Stat`, and the
-/// returned mode says so — callers must trust it for retry progression.
-pub fn get_forced_diff(
-    repo: &Path,
-    mode: DiffMode,
-    max_tokens: usize,
-) -> Result<(String, DiffMode)> {
-    let stat = git::staged_stat_ranked(repo)?;
-    match mode {
-        DiffMode::Stat => Ok((token::truncate_to_tokens(&stat, max_tokens), DiffMode::Stat)),
-        DiffMode::Budgeted => {
-            let per_file = per_file_compact_diffs(repo)?;
-            match build_budgeted(&stat, &per_file, max_tokens) {
-                Some(text) => Ok((text, DiffMode::Budgeted)),
-                None => Ok((token::truncate_to_tokens(&stat, max_tokens), DiffMode::Stat)),
+    match forced {
+        Some(DiffMode::Full) => (full(), DiffMode::Full),
+        Some(DiffMode::Compact) => (compact(), DiffMode::Compact),
+        Some(DiffMode::Budgeted) => budgeted_or_stat(),
+        Some(DiffMode::Stat) => (stat_only(&stat, max_tokens), DiffMode::Stat),
+        None => {
+            let full = full();
+            if token::estimate_tokens(&full) <= max_tokens {
+                return (full, DiffMode::Full);
             }
-        }
-        DiffMode::Full | DiffMode::Compact => {
-            let ranked = git::staged_files_ranked(repo)?;
-            let ctx = if mode == DiffMode::Compact {
-                Some(0)
-            } else {
-                None
-            };
-            let body = git::staged_diff_for_files(repo, ctx, &ranked)?;
-            Ok((format_with_stat_header(&stat, &body), mode))
+            let compact = compact();
+            if token::estimate_tokens(&compact) <= max_tokens {
+                return (compact, DiffMode::Compact);
+            }
+            budgeted_or_stat()
         }
     }
-}
-
-/// Top-level function.
-///
-/// * If `forced_mode` is not `"auto"`, fetch that specific diff.
-/// * Otherwise walk the ladder full → compact → budgeted → stat, returning
-///   the first variant that fits `max_tokens`.
-///
-/// Files are ordered by relevance (lines changed, low-signal files demoted),
-/// and a ranked stat header is prepended so the model can reason about every
-/// changed file even when hunks are truncated.
-pub fn fit_diff(repo: &Path, max_tokens: usize, forced_mode: &str) -> Result<(String, DiffMode)> {
-    if forced_mode != "auto" {
-        let mode = forced_mode
-            .parse::<DiffMode>()
-            .map_err(|_| anyhow::anyhow!("unknown diff mode: {}", forced_mode))?;
-        return get_forced_diff(repo, mode, max_tokens);
-    }
-
-    let stat = git::staged_stat_ranked(repo)?;
-    let per_file = per_file_compact_diffs(repo)?;
-    let ranked: Vec<String> = per_file.iter().map(|(f, _)| f.clone()).collect();
-
-    let full = format_with_stat_header(&stat, &git::staged_diff_for_files(repo, None, &ranked)?);
-    if token::estimate_tokens(&full) <= max_tokens {
-        return Ok((full, DiffMode::Full));
-    }
-
-    let compact_body: Vec<&str> = per_file
-        .iter()
-        .map(|(_, d)| d.as_str())
-        .filter(|d| !d.is_empty())
-        .collect();
-    let compact = format_with_stat_header(&stat, &compact_body.join("\n"));
-    if token::estimate_tokens(&compact) <= max_tokens {
-        return Ok((compact, DiffMode::Compact));
-    }
-
-    if let Some(budgeted) = build_budgeted(&stat, &per_file, max_tokens) {
-        return Ok((budgeted, DiffMode::Budgeted));
-    }
-
-    Ok((token::truncate_to_tokens(&stat, max_tokens), DiffMode::Stat))
 }
 
 // ---------------------------------------------------------------------------
@@ -281,51 +313,38 @@ pub fn fit_diff(repo: &Path, max_tokens: usize, forced_mode: &str) -> Result<(St
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::git::load_staged;
+    use crate::testutil::{git, init_repo, stage_lines, write};
     use crate::token;
-    use std::fs;
-    use std::process::Command;
-    use tempfile::tempdir;
 
-    // -----------------------------------------------------------------------
-    // Unit tests for next_smaller_mode
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn mode_ladder_terminates() {
-        // full → compact → budgeted → stat → None; guards against a future
-        // enum change creating an infinite provider-retry loop.
-        assert_eq!(next_smaller_mode(DiffMode::Full), Some(DiffMode::Compact));
-        assert_eq!(
-            next_smaller_mode(DiffMode::Compact),
-            Some(DiffMode::Budgeted)
-        );
-        assert_eq!(next_smaller_mode(DiffMode::Budgeted), Some(DiffMode::Stat));
-        assert_eq!(next_smaller_mode(DiffMode::Stat), None);
+    fn change(path: &str, lines: usize) -> FileChange {
+        let mut d = format!("diff --git a/{path} b/{path}\n@@ -0,0 +1,{lines} @@\n");
+        for i in 0..lines {
+            d.push_str(&format!("+content line {i} in {path}\n"));
+        }
+        FileChange {
+            path: path.to_string(),
+            old_path: None,
+            added: lines,
+            removed: 0,
+            full: d.clone(),
+            compact: d,
+            withheld: None,
+        }
     }
 
     #[test]
     fn budgeted_mode_parses() {
         assert_eq!("budgeted".parse::<DiffMode>(), Ok(DiffMode::Budgeted));
         assert_eq!(DiffMode::Budgeted.to_string(), "budgeted");
-    }
-
-    // -----------------------------------------------------------------------
-    // Unit tests for build_budgeted (pure, no git)
-    // -----------------------------------------------------------------------
-
-    fn fake_diff(path: &str, lines: usize) -> (String, String) {
-        let mut d = format!("diff --git a/{path} b/{path}\n@@ -0,0 +1,{lines} @@\n");
-        for i in 0..lines {
-            d.push_str(&format!("+content line {i} in {path}\n"));
-        }
-        (path.to_string(), d)
+        assert_eq!(forced_mode("auto"), None);
+        assert_eq!(forced_mode("stat"), Some(DiffMode::Stat));
     }
 
     #[test]
     fn budgeted_none_when_header_exceeds_budget() {
         let stat = " some-file.rs | 999 (+999 -0)\n".repeat(200);
-        let per_file = vec![fake_diff("src/a.rs", 50)];
-        assert_eq!(build_budgeted(&stat, &per_file, 100), None);
+        assert_eq!(build_budgeted(&stat, &[change("src/a.rs", 50)], 100), None);
     }
 
     #[test]
@@ -335,271 +354,158 @@ mod tests {
 
     #[test]
     fn budgeted_output_fits_budget_and_marks_truncation() {
-        let stat = " src/a.rs | 2000  (+2000 -0)";
-        let per_file = vec![fake_diff("src/a.rs", 2000)];
-        let max_tokens = 600;
-        let out = build_budgeted(stat, &per_file, max_tokens).expect("should be viable");
-        assert!(
-            token::estimate_tokens(&out) <= max_tokens,
-            "budgeted output must fit: {} > {max_tokens}",
-            token::estimate_tokens(&out)
-        );
-        assert!(
-            out.contains(TRUNCATION_MARKER),
-            "oversized file should carry truncation marker:\n{out}"
-        );
+        let files = vec![change("src/a.rs", 2000)];
+        let out = build_budgeted(" src/a.rs | 2000", &files, 600).expect("viable");
+        assert!(token::estimate_tokens(&out) <= 600);
+        assert!(out.contains(TRUNCATION_MARKER), "{out}");
         assert!(out.contains("content line 0 in src/a.rs"));
     }
 
     #[test]
+    fn budgeted_gives_unused_budget_to_the_dominant_file() {
+        // One big file plus nine tiny ones: the tiny ones are included whole
+        // and the big one gets nearly all of the rest.
+        let mut files = vec![change("src/big.rs", 2000)];
+        files.extend((0..9).map(|i| change(&format!("src/t{i}.rs"), 1)));
+        let max = 4096;
+        let out = build_budgeted(" x", &files, max).expect("viable");
+        let used = token::estimate_tokens(&out);
+        assert!(used <= max, "{used} > {max}");
+        assert!(
+            used > max * 9 / 10,
+            "budget must not be stranded: used {used} of {max}"
+        );
+        for i in 0..9 {
+            assert!(out.contains(&format!("content line 0 in src/t{i}.rs")));
+        }
+        // Emission order stays relevance order (big file first).
+        assert!(out.find("src/big.rs").unwrap() < out.find("src/t0.rs").unwrap());
+    }
+
+    #[test]
     fn budgeted_signal_files_win_over_bigger_lockfile() {
-        // Ranked input: signal files first (as git::staged_files_ranked
-        // produces), lockfile last despite being biggest.
-        let stat = " x";
-        let per_file = vec![
-            fake_diff("src/a.rs", 100),
-            fake_diff("src/b.rs", 100),
-            fake_diff("Cargo.lock", 3000),
+        let files = vec![
+            change("src/a.rs", 100),
+            change("src/b.rs", 100),
+            change("Cargo.lock", 3000),
         ];
-        let out = build_budgeted(stat, &per_file, 800).expect("viable");
+        let out = build_budgeted(" x", &files, 800).expect("viable");
         assert!(out.contains("content line 0 in src/a.rs"));
         assert!(out.contains("content line 0 in src/b.rs"));
-        // Lockfile gets at most leftovers; if dropped, the omission line says so.
         if !out.contains("content line 0 in Cargo.lock") {
-            assert!(
-                out.contains("[hunks omitted for 1 of 3 files"),
-                "dropped lockfile must be reported:\n{out}"
-            );
+            assert!(out.contains("[hunks omitted for 1 of 3 files"), "{out}");
         }
         assert!(token::estimate_tokens(&out) <= 800);
     }
 
     #[test]
     fn budgeted_all_low_signal_diff_still_gets_hunks() {
-        let stat = " Cargo.lock | 50  (+50 -0) (low-signal)";
-        let per_file = vec![fake_diff("Cargo.lock", 50)];
-        let out = build_budgeted(stat, &per_file, 2048).expect("viable");
-        assert!(
-            out.contains("content line 0 in Cargo.lock"),
-            "all-low-signal commit should include its hunks:\n{out}"
-        );
+        let out = build_budgeted(" Cargo.lock", &[change("Cargo.lock", 50)], 2048).expect("viable");
+        assert!(out.contains("content line 0 in Cargo.lock"), "{out}");
     }
 
     #[test]
     fn budgeted_reports_omitted_files() {
-        let stat = " x";
-        // More files than the budget can give a floor-sized slice to:
-        // the tail must be counted in the omission line.
-        let per_file: Vec<(String, String)> = (0..8)
-            .map(|i| fake_diff(&format!("src/f{i}.rs"), 2000))
+        let files: Vec<FileChange> = (0..8)
+            .map(|i| change(&format!("src/f{i}.rs"), 2000))
             .collect();
-        let out = build_budgeted(stat, &per_file, 500).expect("viable");
+        let out = build_budgeted(" x", &files, 500).expect("viable");
         assert!(token::estimate_tokens(&out) <= 500);
         assert!(
             out.contains("[hunks omitted for") && out.contains("of 8 files"),
-            "omitted files must be reported:\n{out}"
+            "{out}"
         );
     }
 
-    // -----------------------------------------------------------------------
-    // Integration tests with a real temp repo
-    // -----------------------------------------------------------------------
-
-    /// Create an isolated git repo with an initial commit (mirrors git.rs pattern).
-    fn init_repo() -> tempfile::TempDir {
-        let dir = tempdir().expect("failed to create temp dir");
-        let path = dir.path();
-
-        Command::new("git")
-            .args(["init", "-b", "main"])
-            .current_dir(path)
-            .output()
-            .expect("git init failed");
-
-        Command::new("git")
-            .args(["config", "user.email", "test@example.com"])
-            .current_dir(path)
-            .output()
-            .expect("git config email failed");
-        Command::new("git")
-            .args(["config", "user.name", "Test User"])
-            .current_dir(path)
-            .output()
-            .expect("git config name failed");
-
-        fs::write(path.join("README.md"), "# Test\n").expect("write README failed");
-
-        Command::new("git")
-            .args(["add", "README.md"])
-            .current_dir(path)
-            .env("GIT_AUTHOR_NAME", "Test User")
-            .env("GIT_AUTHOR_EMAIL", "test@example.com")
-            .env("GIT_COMMITTER_NAME", "Test User")
-            .env("GIT_COMMITTER_EMAIL", "test@example.com")
-            .output()
-            .expect("git add failed");
-
-        Command::new("git")
-            .args(["commit", "-m", "init"])
-            .current_dir(path)
-            .env("GIT_AUTHOR_NAME", "Test User")
-            .env("GIT_AUTHOR_EMAIL", "test@example.com")
-            .env("GIT_COMMITTER_NAME", "Test User")
-            .env("GIT_COMMITTER_EMAIL", "test@example.com")
-            .output()
-            .expect("git commit failed");
-
-        dir
-    }
-
-    fn stage_lines(path: &std::path::Path, name: &str, lines: usize) {
-        let mut content = String::new();
-        for i in 0..lines {
-            content.push_str(&format!("line {i} of {name}\n"));
+    #[test]
+    fn budgeted_fits_across_many_budgets() {
+        let mut files = vec![change("src/big.rs", 900), change("src/mid.rs", 120)];
+        files.extend((0..20).map(|i| change(&format!("src/s{i}.rs"), 3)));
+        files.push(change("Cargo.lock", 400));
+        for max in [300, 512, 777, 1024, 2048, 4096, 9000] {
+            if let Some(out) = build_budgeted(" x", &files, max) {
+                assert!(token::estimate_tokens(&out) <= max, "max {max}");
+            }
         }
-        fs::write(path.join(name), &content).unwrap();
-        Command::new("git")
-            .args(["add", name])
-            .current_dir(path)
-            .output()
-            .unwrap();
     }
 
     #[test]
-    fn fit_diff_with_temp_repo() {
-        let repo = init_repo();
-        let path = repo.path();
-
-        fs::write(path.join("change.txt"), "hello from fit_diff test\n").unwrap();
-        Command::new("git")
-            .args(["add", "change.txt"])
-            .current_dir(path)
-            .output()
-            .unwrap();
-
-        let (diff, mode) = fit_diff(path, 4096, "auto").expect("fit_diff failed");
-        assert_eq!(mode, DiffMode::Full, "small change should fit as Full");
-        assert!(
-            diff.contains("hello from fit_diff test"),
-            "diff should contain staged content, got: {diff}"
-        );
+    fn stat_lists_summary_first_and_marks_files() {
+        let lock = change("Cargo.lock", 30);
+        let mut renamed = change("new.rs", 1);
+        renamed.old_path = Some("old.rs".into());
+        let mut env = change(".env", 1);
+        env.withheld = Some(crate::git::WITHHELD_SECRET);
+        let staged = Staged {
+            files: vec![renamed, env, lock],
+        };
+        let stat = stat_text(&staged);
+        assert!(stat.starts_with(" 3 files changed"), "{stat}");
+        assert!(stat.contains("old.rs => new.rs"));
+        assert!(stat.contains("(low-signal)"));
+        assert!(stat.contains("(withheld)"));
     }
 
     #[test]
-    fn fit_diff_forced_mode() {
+    fn fit_picks_full_for_small_changes() {
         let repo = init_repo();
-        let path = repo.path();
+        write(repo.path(), "change.txt", "hello from fit test\n");
+        git(repo.path(), &["add", "change.txt"]);
+        let staged = load_staged(repo.path(), &[]).unwrap();
 
-        fs::write(path.join("forced.txt"), "forced stat test\n").unwrap();
-        Command::new("git")
-            .args(["add", "forced.txt"])
-            .current_dir(path)
-            .output()
-            .unwrap();
+        let (diff, mode) = fit(&staged, 4096, None);
+        assert_eq!(mode, DiffMode::Full);
+        assert!(diff.contains("hello from fit test"));
+        assert!(diff.starts_with("Files changed (ranked by relevance):"));
+    }
 
-        let (diff, mode) = fit_diff(path, 4096, "stat").expect("fit_diff forced stat failed");
+    #[test]
+    fn fit_forced_stat() {
+        let repo = init_repo();
+        stage_lines(repo.path(), "forced.txt", 3);
+        let staged = load_staged(repo.path(), &[]).unwrap();
+        let (diff, mode) = fit(&staged, 4096, Some(DiffMode::Stat));
         assert_eq!(mode, DiffMode::Stat);
-        assert!(
-            diff.contains("forced.txt"),
-            "stat output should mention the staged file, got: {diff}"
-        );
+        assert!(diff.contains("forced.txt"));
+        assert!(!diff.contains("line 0 of forced.txt"));
     }
 
     #[test]
-    fn fit_diff_auto_picks_budgeted_when_compact_too_big() {
+    fn fit_auto_picks_budgeted_when_compact_too_big() {
         let repo = init_repo();
-        let path = repo.path();
-        stage_lines(path, "big.txt", 2000);
-
-        let (diff, mode) = fit_diff(path, 600, "auto").expect("fit_diff failed");
-        assert_eq!(mode, DiffMode::Budgeted, "got:\n{diff}");
+        stage_lines(repo.path(), "big.txt", 2000);
+        let staged = load_staged(repo.path(), &[]).unwrap();
+        let (diff, mode) = fit(&staged, 600, None);
+        assert_eq!(mode, DiffMode::Budgeted, "{diff}");
         assert!(token::estimate_tokens(&diff) <= 600);
-        assert!(
-            diff.contains("line 0 of big.txt"),
-            "budgeted diff should contain top-ranked hunks:\n{diff}"
-        );
-    }
-
-    #[test]
-    fn forced_budgeted_returns_budgeted_when_viable() {
-        let repo = init_repo();
-        let path = repo.path();
-        stage_lines(path, "a.txt", 30);
-
-        let (diff, mode) = get_forced_diff(path, DiffMode::Budgeted, 4096).unwrap();
-        assert_eq!(mode, DiffMode::Budgeted);
-        assert!(diff.contains("line 0 of a.txt"));
+        assert!(diff.contains("line 0 of big.txt"));
     }
 
     #[test]
     fn forced_budgeted_falls_back_to_truncated_stat_when_not_viable() {
         let repo = init_repo();
-        let path = repo.path();
-        stage_lines(path, "a.txt", 30);
-
-        let max_tokens = 20;
-        let (diff, mode) = get_forced_diff(path, DiffMode::Budgeted, max_tokens).unwrap();
-        assert_eq!(
-            mode,
-            DiffMode::Stat,
-            "not-viable budgeted must be labeled Stat so retries terminate"
-        );
-        assert!(
-            token::estimate_tokens(&diff) <= max_tokens,
-            "fallback stat must be truncated to budget"
-        );
+        stage_lines(repo.path(), "a.txt", 30);
+        let staged = load_staged(repo.path(), &[]).unwrap();
+        let (diff, mode) = fit(&staged, 20, Some(DiffMode::Budgeted));
+        assert_eq!(mode, DiffMode::Stat);
+        assert!(token::estimate_tokens(&diff) <= 20);
     }
 
     #[test]
-    fn fit_diff_includes_stat_header_and_ranks_largest_first() {
+    fn fit_ranks_largest_first() {
         let repo = init_repo();
-        let path = repo.path();
-
-        // Alphabetically, "a_small.txt" comes first — but "z_big.txt" has
-        // many more changes, so it should win the top spot in both the
-        // stat header and the diff body.
-        fs::write(path.join("a_small.txt"), "x\n").unwrap();
-        let mut big = String::new();
-        for i in 0..40 {
-            big.push_str(&format!("line {i}\n"));
-        }
-        fs::write(path.join("z_big.txt"), &big).unwrap();
-        Command::new("git")
-            .args(["add", "a_small.txt", "z_big.txt"])
-            .current_dir(path)
-            .output()
-            .unwrap();
-
-        let (diff, mode) = fit_diff(path, 8192, "auto").expect("fit_diff failed");
-        assert_eq!(mode, DiffMode::Full, "small change set should fit as Full");
-
-        assert!(
-            diff.starts_with("Files changed (ranked by relevance):"),
-            "diff should start with ranked stat header, got:\n{diff}"
-        );
-        assert!(
-            diff.contains("--- diff"),
-            "diff should contain the diff-section separator, got:\n{diff}"
-        );
-
-        let big_pos = diff.find("z_big.txt").expect("z_big.txt missing");
-        let small_pos = diff.find("a_small.txt").expect("a_small.txt missing");
-        assert!(
-            big_pos < small_pos,
-            "z_big.txt should appear before a_small.txt in the combined output"
-        );
+        stage_lines(repo.path(), "a_small.txt", 1);
+        stage_lines(repo.path(), "z_big.txt", 40);
+        let staged = load_staged(repo.path(), &[]).unwrap();
+        let (diff, mode) = fit(&staged, 8192, None);
+        assert_eq!(mode, DiffMode::Full);
+        assert!(diff.find("z_big.txt").unwrap() < diff.find("a_small.txt").unwrap());
     }
 
     #[test]
     fn format_with_stat_header_combines_in_order() {
         let result = format_with_stat_header("STAT-LINE", "DIFF-BODY");
-        let stat_pos = result.find("STAT-LINE").unwrap();
-        let diff_pos = result.find("DIFF-BODY").unwrap();
-        assert!(stat_pos < diff_pos);
-    }
-
-    #[test]
-    fn format_with_stat_header_handles_empty_stat() {
+        assert!(result.find("STAT-LINE").unwrap() < result.find("DIFF-BODY").unwrap());
         assert_eq!(format_with_stat_header("", "DIFF"), "DIFF");
     }
 }
