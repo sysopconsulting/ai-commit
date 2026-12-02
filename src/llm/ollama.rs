@@ -4,8 +4,8 @@ use futures::stream::unfold;
 use tokio::io::{AsyncBufReadExt, BufReader, Lines};
 use tokio_util::io::StreamReader;
 
-use super::{Message, TokenStream};
-use crate::config::Config;
+use super::{GenOptions, Message, TokenStream};
+use crate::config::{Config, default_api_url};
 
 pub struct OllamaProvider {
     client: reqwest::Client,
@@ -13,36 +13,56 @@ pub struct OllamaProvider {
     model: String,
 }
 
+/// Normalize the configured Ollama URL to the server root: trailing slashes
+/// and a trailing `/v1` (OpenAI-compatible endpoint) or `/api` are removed.
+pub fn base_url(configured: Option<&str>) -> String {
+    let url = configured
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+        .unwrap_or(default_api_url("ollama").unwrap_or("http://localhost:11434"))
+        .trim_end_matches('/');
+    let url = url
+        .strip_suffix("/v1")
+        .or_else(|| url.strip_suffix("/api"))
+        .unwrap_or(url);
+    url.trim_end_matches('/').to_string()
+}
+
 impl OllamaProvider {
     pub fn new(config: &Config) -> Self {
-        let api_url = config
-            .api_url
-            .clone()
-            .unwrap_or_else(|| "http://localhost:11434".into());
         OllamaProvider {
-            client: reqwest::Client::builder()
-                .connect_timeout(std::time::Duration::from_secs(10))
-                .build()
-                .unwrap_or_default(),
-            api_url,
+            client: super::http_client(config.timeout_secs),
+            api_url: base_url(config.api_url.as_deref()),
             model: config.model.clone(),
         }
+    }
+
+    pub fn api_url(&self) -> &str {
+        &self.api_url
     }
 
     /// Build the request body. `think` is omitted entirely for the
     /// compatibility retry — older Ollama versions reject the field for models
     /// without thinking support.
-    fn request_body(&self, messages: &[Message], with_think: bool) -> serde_json::Value {
+    fn request_body(
+        &self,
+        messages: &[Message],
+        options: &GenOptions,
+        with_think: bool,
+    ) -> serde_json::Value {
+        let mut opts = serde_json::json!({
+            "temperature": options.temperature,
+            // Bound runaway generation. A 6-bullet message is ~120 tokens.
+            "num_predict": options.max_output_tokens,
+        });
+        if let Some(n) = options.num_ctx {
+            opts["num_ctx"] = serde_json::json!(n);
+        }
         let mut body = serde_json::json!({
             "model": self.model,
             "messages": messages,
             "stream": true,
-            "options": {
-                // Near-deterministic: this task has one right answer.
-                "temperature": TEMPERATURE,
-                // Bound runaway generation. A 6-bullet message is ~120 tokens.
-                "num_predict": NUM_PREDICT,
-            },
+            "options": opts,
         });
         if with_think {
             // Suppress reasoning tokens; acm discards them anyway.
@@ -51,13 +71,17 @@ impl OllamaProvider {
         body
     }
 
-    pub async fn chat_stream(&self, messages: Vec<Message>) -> Result<TokenStream> {
+    pub async fn chat_stream(
+        &self,
+        messages: Vec<Message>,
+        options: &GenOptions,
+    ) -> Result<TokenStream> {
         let url = format!("{}/api/chat", self.api_url);
 
         let mut response = self
             .client
             .post(&url)
-            .json(&self.request_body(&messages, true))
+            .json(&self.request_body(&messages, options, true))
             .send()
             .await
             .with_context(|| {
@@ -67,14 +91,9 @@ impl OllamaProvider {
                 )
             })?;
 
-        // A missing model must keep its own diagnostic and is never retried.
         if response.status() == reqwest::StatusCode::NOT_FOUND {
-            let model = self.model.clone();
-            anyhow::bail!(
-                "model {} not found. Run ollama pull {} or acm config set model=<name>",
-                model,
-                model
-            );
+            let body = response.text().await.unwrap_or_default();
+            return Err(not_found_error(&self.model, &url, &body));
         }
 
         // Best-effort compatibility: a server that rejects `think` as an
@@ -89,7 +108,7 @@ impl OllamaProvider {
                 response = self
                     .client
                     .post(&url)
-                    .json(&self.request_body(&messages, false))
+                    .json(&self.request_body(&messages, options, false))
                     .send()
                     .await
                     .with_context(|| format!("cannot connect to Ollama at {}", self.api_url))?;
@@ -124,7 +143,8 @@ impl OllamaProvider {
         let buf_reader = BufReader::new(stream_reader);
         let lines: Lines<BufReader<StreamReader<_, _>>> = buf_reader.lines();
 
-        let stream = unfold(StreamState::new(lines), |mut st| async move {
+        let state = StreamState::new(lines, options.max_output_tokens);
+        let stream = unfold(state, |mut st| async move {
             // A terminal error queued alongside the final content chunk is
             // emitted on the next poll, then the stream ends.
             if let Some(err) = st.pending_error.take() {
@@ -136,6 +156,7 @@ impl OllamaProvider {
             }
             loop {
                 match st.lines.next_line().await {
+                    Ok(Some(line)) if line.trim().is_empty() => {}
                     Ok(Some(line)) => {
                         let chunk = match parse_ollama_line(&line) {
                             Ok(c) => c,
@@ -146,6 +167,9 @@ impl OllamaProvider {
                         };
                         if chunk.tool_call {
                             st.tool_call_seen = true;
+                        }
+                        if chunk.thinking {
+                            st.thinking_seen = true;
                         }
                         // Whitespace-only content must not count as real
                         // output, or a tool call preceded by " \n" would report
@@ -174,7 +198,7 @@ impl OllamaProvider {
                     // EOF without a `done` record: apply the same checks.
                     Ok(None) => {
                         st.finished = true;
-                        return st.eof_error().map(|e| (Err(e), st));
+                        return st.no_content_error().map(|e| (Err(e), st));
                     }
                     Err(e) => {
                         st.finished = true;
@@ -188,9 +212,27 @@ impl OllamaProvider {
     }
 }
 
-/// Sampling settings sent with every Ollama request.
-const TEMPERATURE: f32 = 0.2;
-const NUM_PREDICT: u32 = 512;
+/// A 404 from `/api/chat` is either a missing model (the body says so) or a
+/// wrong URL. Only the former should suggest `ollama pull`.
+fn not_found_error(model: &str, url: &str, body: &str) -> anyhow::Error {
+    let lower = body.to_lowercase();
+    if lower.contains("model") && lower.contains("not found") {
+        anyhow::anyhow!(
+            "model {model} not found. Run ollama pull {model} or acm config set model=<name>"
+        )
+    } else {
+        let body = body.trim();
+        let detail = if body.is_empty() {
+            String::new()
+        } else {
+            format!(" ({body})")
+        };
+        anyhow::anyhow!(
+            "Ollama endpoint not found: POST {url} returned 404{detail}. \
+             Check api_url; it should be the server root, e.g. http://localhost:11434"
+        )
+    }
+}
 
 fn is_request_validation_status(status: reqwest::StatusCode) -> bool {
     status == reqwest::StatusCode::BAD_REQUEST
@@ -205,22 +247,28 @@ pub struct Chunk {
     pub done: bool,
     pub done_reason: Option<String>,
     pub tool_call: bool,
+    /// The record carried reasoning in `message.thinking`.
+    pub thinking: bool,
 }
 
 struct StreamState<R> {
     lines: Lines<R>,
+    cap: u32,
     content_seen: bool,
     tool_call_seen: bool,
+    thinking_seen: bool,
     pending_error: Option<anyhow::Error>,
     finished: bool,
 }
 
 impl<R> StreamState<R> {
-    fn new(lines: Lines<R>) -> Self {
+    fn new(lines: Lines<R>, cap: u32) -> Self {
         Self {
             lines,
+            cap,
             content_seen: false,
             tool_call_seen: false,
+            thinking_seen: false,
             pending_error: None,
             finished: false,
         }
@@ -229,15 +277,18 @@ impl<R> StreamState<R> {
     /// The error to raise once the provider says it is done, if any.
     fn terminal_error(&self, chunk: &Chunk) -> Option<anyhow::Error> {
         if chunk.done_reason.as_deref() == Some("length") {
+            let cap = self.cap;
+            if self.thinking_seen && !self.content_seen {
+                return Some(anyhow::anyhow!(
+                    "model spent the whole max_output_tokens budget ({cap}) on reasoning. \
+                     Raise max_output_tokens or use a model that can turn thinking off."
+                ));
+            }
             return Some(anyhow::anyhow!(
-                "model output hit the {NUM_PREDICT}-token cap and is truncated. \
-                 Re-run, or use a model that follows the format more closely."
+                "model output hit the max_output_tokens cap ({cap}) and is truncated. \
+                 Re-run, raise max_output_tokens, or use a model that follows the format more closely."
             ));
         }
-        self.no_content_error()
-    }
-
-    fn eof_error(&self) -> Option<anyhow::Error> {
         self.no_content_error()
     }
 
@@ -277,6 +328,10 @@ pub fn parse_ollama_line(line: &str) -> Result<Chunk> {
             .and_then(|m| m.get("tool_calls"))
             .and_then(|t| t.as_array())
             .is_some_and(|calls| !calls.is_empty()),
+        thinking: message
+            .and_then(|m| m.get("thinking"))
+            .and_then(|t| t.as_str())
+            .is_some_and(|t| !t.is_empty()),
     })
 }
 
@@ -300,6 +355,14 @@ fn format_ollama_error(status: reqwest::StatusCode, body: &str) -> String {
 mod tests {
     use super::*;
 
+    fn opts() -> GenOptions {
+        GenOptions {
+            temperature: 0.2,
+            max_output_tokens: 512,
+            num_ctx: None,
+        }
+    }
+
     #[test]
     fn parse_content_token() {
         let line =
@@ -308,6 +371,7 @@ mod tests {
         assert_eq!(chunk.content.as_deref(), Some("Hello"));
         assert!(!chunk.done);
         assert!(!chunk.tool_call);
+        assert!(!chunk.thinking);
     }
 
     #[test]
@@ -322,15 +386,19 @@ mod tests {
     fn parse_reports_tool_calls() {
         let line = r#"{"message":{"role":"assistant","content":"","tool_calls":[{"function":{"name":"open_file"}}]},"done":true,"done_reason":"stop"}"#;
         let chunk = parse_ollama_line(line).unwrap();
-        assert!(chunk.tool_call, "tool_calls must be reported");
+        assert!(chunk.tool_call);
         assert_eq!(chunk.content, None);
         assert!(chunk.done);
     }
 
     #[test]
+    fn parse_reports_thinking() {
+        let line = r#"{"message":{"role":"assistant","content":"","thinking":"hmm"},"done":false}"#;
+        assert!(parse_ollama_line(line).unwrap().thinking);
+    }
+
+    #[test]
     fn parse_reports_content_and_terminal_metadata_together() {
-        // One record can carry the final content fragment AND the stop reason;
-        // neither may be lost.
         let line = r#"{"message":{"role":"assistant","content":"tail"},"done":true,"done_reason":"length"}"#;
         let chunk = parse_ollama_line(line).unwrap();
         assert_eq!(chunk.content.as_deref(), Some("tail"));
@@ -347,10 +415,7 @@ mod tests {
     #[test]
     fn parse_invalid_json_returns_error() {
         let err = parse_ollama_line("not json").unwrap_err();
-        assert!(
-            err.to_string().contains("invalid Ollama stream JSON"),
-            "error should mention invalid stream JSON, got: {err}"
-        );
+        assert!(err.to_string().contains("invalid Ollama stream JSON"));
     }
 
     #[test]
@@ -371,27 +436,51 @@ mod tests {
             content: "hi".into(),
         }];
 
-        let with = p.request_body(&msgs, true);
+        let with = p.request_body(&msgs, &opts(), true);
         assert_eq!(with["think"], serde_json::json!(false));
-        assert_eq!(
-            with["options"]["num_predict"],
-            serde_json::json!(NUM_PREDICT)
-        );
+        assert_eq!(with["options"]["num_predict"], serde_json::json!(512));
         assert_eq!(with["stream"], serde_json::json!(true));
+        assert!((with["options"]["temperature"].as_f64().unwrap() - 0.2).abs() < 1e-6);
         assert!(
-            (with["options"]["temperature"].as_f64().unwrap() - TEMPERATURE as f64).abs() < 1e-6
+            with["options"].get("num_ctx").is_none(),
+            "num_ctx is opt-in: a different value forces a model reload"
         );
 
-        // The retry drops only `think`; options must survive.
-        let without = p.request_body(&msgs, false);
-        assert!(
-            without.get("think").is_none(),
-            "retry body must omit think entirely"
+        let without = p.request_body(&msgs, &opts(), false);
+        assert!(without.get("think").is_none());
+        assert_eq!(without["options"]["num_predict"], serde_json::json!(512));
+
+        let with_ctx = p.request_body(
+            &msgs,
+            &GenOptions {
+                num_ctx: Some(8192),
+                ..opts()
+            },
+            true,
         );
-        assert_eq!(
-            without["options"]["num_predict"],
-            serde_json::json!(NUM_PREDICT)
+        assert_eq!(with_ctx["options"]["num_ctx"], serde_json::json!(8192));
+    }
+
+    #[test]
+    fn base_url_normalization() {
+        assert_eq!(base_url(None), "http://localhost:11434");
+        assert_eq!(base_url(Some("")), "http://localhost:11434");
+        assert_eq!(base_url(Some("http://h:11434/")), "http://h:11434");
+        assert_eq!(base_url(Some("http://h:11434/v1/")), "http://h:11434");
+        assert_eq!(base_url(Some("http://h:11434/api")), "http://h:11434");
+    }
+
+    #[test]
+    fn not_found_distinguishes_missing_model_from_wrong_url() {
+        let model = not_found_error(
+            "llama3",
+            "http://h/api/chat",
+            r#"{"error":"model 'llama3' not found"}"#,
         );
+        assert!(model.to_string().contains("ollama pull llama3"), "{model}");
+        let url = not_found_error("llama3", "http://h/x/api/chat", "404 page not found");
+        assert!(url.to_string().contains("Check api_url"), "{url}");
+        assert!(!url.to_string().contains("ollama pull"), "{url}");
     }
 
     #[test]
@@ -401,7 +490,6 @@ mod tests {
         assert!(is_request_validation_status(
             StatusCode::UNPROCESSABLE_ENTITY
         ));
-        // 404 keeps its own model-not-found diagnostic and must not be retried.
         assert!(!is_request_validation_status(StatusCode::NOT_FOUND));
         assert!(!is_request_validation_status(
             StatusCode::INTERNAL_SERVER_ERROR
@@ -412,18 +500,12 @@ mod tests {
     fn parse_error_payload_returns_error() {
         let line = r#"{"error":"context length exceeded"}"#;
         let err = parse_ollama_line(line).unwrap_err();
-        assert!(
-            err.to_string().contains("context length exceeded"),
-            "error should include provider message, got: {err}"
-        );
+        assert!(err.to_string().contains("context length exceeded"));
     }
 
     #[test]
     fn error_message_includes_response_body() {
         let err = format_ollama_error(reqwest::StatusCode::BAD_REQUEST, "context length exceeded");
-        assert!(
-            err.contains("context length exceeded"),
-            "error should include response body, got: {err}"
-        );
+        assert!(err.contains("context length exceeded"));
     }
 }

@@ -1,5 +1,5 @@
 use anyhow::{Result, bail};
-use crossterm::event::{Event, KeyCode, KeyModifiers, read};
+use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers, read};
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
 use futures::StreamExt;
 use std::io::{self, IsTerminal, Write};
@@ -27,6 +27,41 @@ impl Drop for RawModeGuard {
     fn drop(&mut self) {
         let _ = disable_raw_mode();
     }
+}
+
+/// Read one line without echo (API keys). Falls back to a plain line read
+/// when stdin is not a terminal. Ctrl-C aborts.
+pub fn read_secret() -> Result<String> {
+    if !io::stdin().is_terminal() {
+        let mut line = String::new();
+        io::stdin().read_line(&mut line)?;
+        return Ok(line.trim().to_string());
+    }
+    let mut secret = String::new();
+    {
+        let _raw = RawModeGuard::enable()?;
+        loop {
+            if let Event::Key(key) = read()?
+                && key.kind == KeyEventKind::Press
+            {
+                match (key.code, key.modifiers) {
+                    (KeyCode::Char('c'), KeyModifiers::CONTROL) => {
+                        drop(_raw);
+                        eprintln!();
+                        bail!("cancelled");
+                    }
+                    (KeyCode::Enter, _) => break,
+                    (KeyCode::Backspace, _) => {
+                        secret.pop();
+                    }
+                    (KeyCode::Char(c), _) => secret.push(c),
+                    _ => {}
+                }
+            }
+        }
+    }
+    eprintln!();
+    Ok(secret.trim().to_string())
 }
 
 pub fn print_summary(files: usize, insertions: usize, deletions: usize) {

@@ -259,6 +259,7 @@ async fn generate(cli: &Cli) -> Result<()> {
     );
 
     let provider = llm::Provider::from_config(&cfg)?;
+    let gen_options = llm::GenOptions::from_config(&cfg);
 
     if should_show_diff_before_generation(cli.yes, cli.dry_run, cli.hook.is_some()) {
         git::show_staged_diff_paged(&repo)?;
@@ -289,7 +290,7 @@ async fn generate(cli: &Cli) -> Result<()> {
             },
         ];
 
-        let mut stream = match provider.chat_stream(messages).await {
+        let mut stream = match provider.chat_stream(messages, &gen_options).await {
             Ok(s) => s,
             Err(e) => {
                 // Halving the budget always terminates: below the floor the
