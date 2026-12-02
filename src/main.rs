@@ -423,9 +423,10 @@ async fn interactive(cli: &Cli, session: &Session) -> Result<()> {
     let show_diff = session.cfg.show_diff && !cli.no_pager && std::io::stderr().is_terminal();
     if show_diff {
         // Generation overlaps the pager only when the model runs on this
-        // machine: a remote request must not leave before the user has seen
-        // (and had the chance to abort on) the diff.
-        if llm::is_loopback_url(session.provider.api_url()) {
+        // machine: a remote request (including an Ollama :cloud tag served
+        // through the local daemon) must not leave before the user has seen,
+        // and had the chance to abort on, the diff.
+        if session.provider.stays_local() {
             prefetched = Some(session.spawn_request(cli.context.as_deref(), temperature));
         }
         let repo = session.repo.clone();

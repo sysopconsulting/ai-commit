@@ -41,6 +41,10 @@ impl OllamaProvider {
         &self.api_url
     }
 
+    pub fn model(&self) -> &str {
+        &self.model
+    }
+
     /// Build the request body. `think` is omitted entirely for the
     /// compatibility retry — older Ollama versions reject the field for models
     /// without thinking support.

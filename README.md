@@ -89,8 +89,9 @@ acm hook uninstall           # remove acm's hook (restores a chained one)
 
 With staged changes, `acm` shows the staged diff in Git's pager (the same one
 `git diff` uses: `GIT_PAGER`, `core.pager`, `PAGER`, then `less`). When the
-model runs on this machine, generation starts while the pager is open; with a
-remote provider nothing is sent until you quit the pager. The message streams
+model runs on this machine (a loopback URL, and not an Ollama `:cloud` tag),
+generation starts while the pager is open; for anything else nothing is sent
+until you quit the pager. The message streams
 to stderr, then the action prompt appears:
 
 ```text

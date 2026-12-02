@@ -84,6 +84,14 @@ pub fn is_loopback_url(url: &str) -> bool {
     host == "localhost" || host == "::1" || host.starts_with("127.")
 }
 
+/// Ollama tags served by Ollama Cloud through the local daemon
+/// (`glm-5.3:cloud`, `gpt-oss:120b-cloud`): the URL is local, the model is not.
+pub fn is_ollama_cloud_model(model: &str) -> bool {
+    model
+        .rsplit_once(':')
+        .is_some_and(|(_, tag)| tag == "cloud" || tag.ends_with("-cloud"))
+}
+
 /// Path part of a URL (`/v1/...`), empty when there is none.
 pub(crate) fn url_path(url: &str) -> &str {
     let rest = url.split_once("://").map(|(_, r)| r).unwrap_or(url);
@@ -129,11 +137,15 @@ impl Provider {
         }
     }
 
-    /// The base URL requests go to.
-    pub fn api_url(&self) -> &str {
+    /// True when the diff never leaves this machine: a loopback URL, and for
+    /// Ollama not a `:cloud` tag. Only then may a request start before the
+    /// user has looked at the diff.
+    pub fn stays_local(&self) -> bool {
         match self {
-            Provider::Ollama(p) => p.api_url(),
-            Provider::OpenAi(p) => p.api_url(),
+            Provider::Ollama(p) => {
+                is_loopback_url(p.api_url()) && !is_ollama_cloud_model(p.model())
+            }
+            Provider::OpenAi(p) => is_loopback_url(p.api_url()),
         }
     }
 }
@@ -181,6 +193,31 @@ mod tests {
         ] {
             assert!(!is_loopback_url(no), "{no}");
         }
+    }
+
+    #[test]
+    fn ollama_cloud_tags_are_not_local() {
+        assert!(is_ollama_cloud_model("glm-5.3:cloud"));
+        assert!(is_ollama_cloud_model("gpt-oss:120b-cloud"));
+        assert!(!is_ollama_cloud_model("qwen3.6:35b-a3b-coding"));
+        assert!(!is_ollama_cloud_model("cloudy-model"));
+
+        let local = |model: &str| {
+            Provider::from_config(&Config {
+                model: model.to_string(),
+                ..Config::default()
+            })
+            .unwrap()
+            .stays_local()
+        };
+        assert!(local("qwen3.6:35b-a3b-coding"));
+        assert!(!local("glm-5.3:cloud"));
+        let remote_url = Provider::from_config(&Config {
+            api_url: Some("http://gpu-box:11434".into()),
+            ..Config::default()
+        })
+        .unwrap();
+        assert!(!remote_url.stays_local());
     }
 
     #[test]
