@@ -1,6 +1,7 @@
 use anyhow::{Context, Result, bail};
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 /// A `git` command. Under `cfg(test)` the developer's global and system git
 /// config are ignored so tests are hermetic.
@@ -409,33 +410,6 @@ pub fn unstaged_stat(repo: &Path) -> Result<String> {
     Ok(output)
 }
 
-/// Show the staged diff in a pager (`$PAGER` or `less -R`).
-/// Blocks until the user quits the pager.
-pub fn show_staged_diff_paged(repo: &Path) -> Result<()> {
-    let pager = std::env::var("PAGER").unwrap_or_else(|_| "less -R".into());
-    let parts: Vec<&str> = pager.split_whitespace().collect();
-    let (cmd, args) = parts.split_first().unwrap_or((&"less", &["-R"][..]));
-
-    let diff_output = git_cmd(repo)
-        .args(["diff", "--cached", "--color=always"])
-        .output()
-        .context("failed to run git diff --cached")?;
-
-    let mut child = Command::new(cmd)
-        .args(args)
-        .stdin(std::process::Stdio::piped())
-        .spawn()
-        .with_context(|| format!("failed to spawn pager: {pager}"))?;
-
-    if let Some(mut stdin) = child.stdin.take() {
-        use std::io::Write;
-        let _ = stdin.write_all(&diff_output.stdout);
-    }
-
-    child.wait().context("pager exited with error")?;
-    Ok(())
-}
-
 /// Returns true if there are unstaged or untracked changes in the working tree.
 pub fn has_unstaged_changes(repo: &Path) -> bool {
     git_in(repo, &["status", "--porcelain"])
@@ -449,25 +423,82 @@ pub fn stage_all(repo: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Runs `git commit -m <message>` in `repo`.
-pub fn commit(repo: &Path, message: &str) -> Result<()> {
-    let output = git_cmd(repo)
-        .args(["commit", "-m", message])
-        .env("ACM_SKIP_HOOK", "1")
-        .output()
-        .context("Failed to run: git commit")?;
+/// A child's stdout redirected to our stderr: stdout carries only the commit
+/// message, while git's own output (and hook output) should still be seen.
+fn stdout_to_stderr() -> Stdio {
+    Stdio::from(std::io::stderr())
+}
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        bail!("git commit: {}", stderr)
+/// Create the commit. The message goes through stdin (`-F -`); git's output
+/// and any hook output are shown on stderr as they happen.
+pub fn commit(repo: &Path, message: &str) -> Result<()> {
+    let mut child = git_cmd(repo)
+        .args(["commit", "-F", "-"])
+        .env("ACM_SKIP_HOOK", "1")
+        .stdin(Stdio::piped())
+        .stdout(stdout_to_stderr())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .context("Failed to run: git commit")?;
+    {
+        let mut stdin = child.stdin.take().context("git commit has no stdin")?;
+        stdin.write_all(message.as_bytes())?;
+    }
+    let status = child.wait().context("Failed to wait for git commit")?;
+    if !status.success() {
+        bail!("git commit failed ({status})");
     }
     Ok(())
 }
 
-/// Push the current branch to origin.
+/// Remote for a branch without an upstream: `remote.pushDefault`, else
+/// `origin`, else the only remote.
+fn push_remote(repo: &Path) -> Result<String> {
+    if let Ok(remote) = git_in(repo, &["config", "--get", "remote.pushDefault"])
+        && !remote.is_empty()
+    {
+        return Ok(remote);
+    }
+    let remotes = git_in(repo, &["remote"])?;
+    let remotes: Vec<&str> = remotes.lines().collect();
+    if remotes.contains(&"origin") {
+        return Ok("origin".to_string());
+    }
+    if let [only] = remotes.as_slice() {
+        return Ok(only.to_string());
+    }
+    bail!(
+        "the current branch has no upstream and there is no single remote to push to; \
+         run git push --set-upstream <remote> HEAD"
+    )
+}
+
+/// Push the current branch. A branch without an upstream is pushed with
+/// `--set-upstream`. Output (progress, credential prompts) is shown.
 pub fn push(repo: &Path) -> Result<()> {
-    git_in(repo, &["push"])?;
+    let has_upstream = git_in(
+        repo,
+        &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
+    )
+    .is_ok();
+    let mut args: Vec<String> = vec!["push".into()];
+    if !has_upstream {
+        args.extend(["--set-upstream".into(), push_remote(repo)?, "HEAD".into()]);
+    }
+    let status = git_cmd(repo)
+        .args(&args)
+        .stdout(stdout_to_stderr())
+        .status()
+        .context("Failed to run: git push")?;
+    if !status.success() {
+        bail!("git push failed ({status})");
+    }
     Ok(())
+}
+
+/// `git var <name>` (e.g. `GIT_PAGER`, `GIT_EDITOR`), `None` if unset/failed.
+pub fn git_var(repo: &Path, name: &str) -> Option<String> {
+    git_in(repo, &["var", name]).ok().filter(|v| !v.is_empty())
 }
 
 /// Returns the root of the current git repository.
@@ -774,5 +805,59 @@ mod tests {
 
         stage_lines(path, "skip_hook.txt", 1);
         commit(path, "commit through acm").unwrap();
+    }
+
+    #[test]
+    fn push_sets_upstream_when_missing() {
+        let remote = tempfile::tempdir().unwrap();
+        git(remote.path(), &["init", "-q", "--bare", "-b", "main"]);
+        let repo = init_repo();
+        let path = repo.path();
+        git(
+            path,
+            &["remote", "add", "origin", remote.path().to_str().unwrap()],
+        );
+        push(path).unwrap();
+        let upstream = git(
+            path,
+            &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
+        );
+        assert_eq!(upstream.trim(), "origin/main");
+        // Second push goes through the upstream.
+        stage_lines(path, "more.txt", 1);
+        commit(path, "more").unwrap();
+        push(path).unwrap();
+        let remote_head = git(remote.path(), &["log", "--oneline", "-1", "main"]);
+        assert!(remote_head.contains("more"), "{remote_head}");
+    }
+
+    #[test]
+    fn push_without_remote_explains_what_to_do() {
+        let repo = init_repo();
+        let err = push(repo.path()).unwrap_err();
+        assert!(err.to_string().contains("no upstream"), "{err}");
+    }
+
+    #[test]
+    fn commit_message_keeps_hash_lines_and_body() {
+        let repo = init_repo();
+        let path = repo.path();
+        stage_lines(path, "a.txt", 1);
+        commit(path, "feat: x\n\n- fixes #12").unwrap();
+        let body = git(path, &["log", "-1", "--format=%B"]);
+        assert_eq!(body.trim(), "feat: x\n\n- fixes #12");
+    }
+
+    #[test]
+    fn git_var_resolves_editor() {
+        let repo = init_repo();
+        git(repo.path(), &["config", "core.editor", "my-editor --wait"]);
+        // GIT_EDITOR in the environment would win; only assert when unset.
+        if std::env::var_os("GIT_EDITOR").is_none() {
+            assert_eq!(
+                git_var(repo.path(), "GIT_EDITOR").as_deref(),
+                Some("my-editor --wait")
+            );
+        }
     }
 }
