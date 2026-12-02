@@ -99,11 +99,16 @@ pub fn build_trailing_instruction(config: &Config, scope: Option<&str>) -> Strin
     if config.emoji {
         // The emoji must follow "<type>: " so the header stays parseable by
         // is_commit_line — a leading emoji would fail validation.
-        lines.push("Place a relevant emoji immediately after \": \", not before the type.".to_string());
+        lines.push(
+            "Place a relevant emoji immediately after \": \", not before the type.".to_string(),
+        );
     }
 
     if config.language != "en" {
-        lines.push(format!("Write the message in language: {}", config.language));
+        lines.push(format!(
+            "Write the message in language: {}",
+            config.language
+        ));
     }
 
     lines.push("Output only the commit message.".to_string());
@@ -132,16 +137,16 @@ pub(crate) fn think_tag_at(s: &str) -> Option<(usize, bool)> {
     }
     const FULL: &[u8] = b"thinking";
     const SHORT: &[u8] = b"think";
-    let name_len = if bytes.len() >= i + FULL.len()
-        && bytes[i..i + FULL.len()].eq_ignore_ascii_case(FULL)
-    {
-        FULL.len()
-    } else if bytes.len() >= i + SHORT.len() && bytes[i..i + SHORT.len()].eq_ignore_ascii_case(SHORT)
-    {
-        SHORT.len()
-    } else {
-        return None;
-    };
+    let name_len =
+        if bytes.len() >= i + FULL.len() && bytes[i..i + FULL.len()].eq_ignore_ascii_case(FULL) {
+            FULL.len()
+        } else if bytes.len() >= i + SHORT.len()
+            && bytes[i..i + SHORT.len()].eq_ignore_ascii_case(SHORT)
+        {
+            SHORT.len()
+        } else {
+            return None;
+        };
     i += name_len;
     match bytes.get(i) {
         Some(&b'>') => Some((i + 1, closing)),
@@ -205,10 +210,7 @@ pub(crate) fn could_be_think_tag_prefix(s: &str) -> bool {
 /// (``- filter `<think>...</think>` spans``) is still stripped, mangling that
 /// line. Distinguishing it from genuine inline reasoning is not possible
 /// without understanding the prose, and inline pairs must keep being stripped.
-fn keep_reasoning_tags(
-    text: &str,
-    tags: Vec<(usize, usize, bool)>,
-) -> Vec<(usize, usize, bool)> {
+fn keep_reasoning_tags(text: &str, tags: Vec<(usize, usize, bool)>) -> Vec<(usize, usize, bool)> {
     // Match openers to closers so we know which openers are paired.
     let mut paired = vec![false; tags.len()];
     let mut open_stack: Vec<usize> = Vec::new();
@@ -380,10 +382,11 @@ pub fn clean_message(raw: &str) -> String {
 /// (`feat!: ...`, `feat(api)!: ...`).
 fn is_commit_line(line: &str) -> bool {
     let lower = line.trim().to_lowercase();
-    let Some(rest) = TYPES
-        .iter()
-        .find_map(|t| lower.strip_prefix(*t).filter(|r| r.starts_with([':', '(', '!'])))
-    else {
+    let Some(rest) = TYPES.iter().find_map(|t| {
+        lower
+            .strip_prefix(*t)
+            .filter(|r| r.starts_with([':', '(', '!']))
+    }) else {
         return false;
     };
 
@@ -754,7 +757,8 @@ mod tests {
 
     #[test]
     fn clean_think_fence_and_preamble_combined() {
-        let raw = "<think>hmm</think>\nHere is the message:\n```\nfeat(api): add rate limiting\n```";
+        let raw =
+            "<think>hmm</think>\nHere is the message:\n```\nfeat(api): add rate limiting\n```";
         assert_eq!(clean_message(raw), "feat(api): add rate limiting");
     }
 
@@ -798,12 +802,12 @@ mod tests {
             assert!(is_commit_line(good), "should accept: {good}");
         }
         for bad in [
-            "fix(broken subject",   // unclosed scope
-            "fix(: nonsense",       // empty scope
-            "fix:",                 // no subject
-            "fix:   ",              // whitespace-only subject
-            "fixture: not a type",  // type must match exactly
-            "update the readme",    // no type at all
+            "fix(broken subject",  // unclosed scope
+            "fix(: nonsense",      // empty scope
+            "fix:",                // no subject
+            "fix:   ",             // whitespace-only subject
+            "fixture: not a type", // type must match exactly
+            "update the readme",   // no type at all
             "",
         ] {
             assert!(!is_commit_line(bad), "should reject: {bad}");

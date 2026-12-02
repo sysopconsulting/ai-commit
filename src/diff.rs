@@ -203,7 +203,11 @@ fn per_file_compact_diffs(repo: &Path) -> Result<Vec<(String, String)>> {
 /// and the mode ACTUALLY produced: a forced/retried `Budgeted` that is not
 /// viable within `max_tokens` degrades to (truncated) `Stat`, and the
 /// returned mode says so — callers must trust it for retry progression.
-pub fn get_forced_diff(repo: &Path, mode: DiffMode, max_tokens: usize) -> Result<(String, DiffMode)> {
+pub fn get_forced_diff(
+    repo: &Path,
+    mode: DiffMode,
+    max_tokens: usize,
+) -> Result<(String, DiffMode)> {
     let stat = git::staged_stat_ranked(repo)?;
     match mode {
         DiffMode::Stat => Ok((token::truncate_to_tokens(&stat, max_tokens), DiffMode::Stat)),
@@ -216,7 +220,11 @@ pub fn get_forced_diff(repo: &Path, mode: DiffMode, max_tokens: usize) -> Result
         }
         DiffMode::Full | DiffMode::Compact => {
             let ranked = git::staged_files_ranked(repo)?;
-            let ctx = if mode == DiffMode::Compact { Some(0) } else { None };
+            let ctx = if mode == DiffMode::Compact {
+                Some(0)
+            } else {
+                None
+            };
             let body = git::staged_diff_for_files(repo, ctx, &ranked)?;
             Ok((format_with_stat_header(&stat, &body), mode))
         }

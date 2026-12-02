@@ -120,7 +120,11 @@ impl ThinkFilter {
     /// inside a think span, where it is reasoning).
     fn flush(&mut self) -> String {
         let pending = std::mem::take(&mut self.pending);
-        if self.depth == 0 { pending } else { String::new() }
+        if self.depth == 0 {
+            pending
+        } else {
+            String::new()
+        }
     }
 }
 
@@ -321,17 +325,18 @@ mod tests {
 
     #[test]
     fn filter_suppresses_think_span_and_requests_placeholder() {
-        let (out, placeholder) =
-            run_filter(&["<think>internal reasoning</think>", "fix: handle empty input"]);
+        let (out, placeholder) = run_filter(&[
+            "<think>internal reasoning</think>",
+            "fix: handle empty input",
+        ]);
         assert_eq!(out, "fix: handle empty input");
         assert!(placeholder);
     }
 
     #[test]
     fn filter_handles_tag_split_across_chunks() {
-        let (out, placeholder) = run_filter(&[
-            "<th", "ink>reason", "ing</th", "ink>", "feat: add retry",
-        ]);
+        let (out, placeholder) =
+            run_filter(&["<th", "ink>reason", "ing</th", "ink>", "feat: add retry"]);
         assert_eq!(out, "feat: add retry");
         assert!(placeholder);
     }
