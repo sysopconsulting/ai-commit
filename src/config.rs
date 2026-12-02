@@ -1,32 +1,35 @@
-use anyhow::{Context, Result};
-use serde::Deserialize;
-use std::path::PathBuf;
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+use std::io::Write;
+use std::path::{Path, PathBuf};
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize, Serialize, Clone, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub provider: String,
     pub model: String,
     pub api_url: Option<String>,
     pub api_key: Option<String>,
+    /// Budget for the whole prompt sent to the model (system prompt, diff,
+    /// instructions), in estimated tokens.
     pub max_input_tokens: usize,
+    /// Cap on generated tokens (Ollama `num_predict`, OpenAI `max_tokens`).
+    pub max_output_tokens: u32,
+    pub temperature: f64,
+    /// Per-read network timeout: how long to wait for the next streamed bytes.
+    pub timeout_secs: u64,
+    /// Ollama context window to request. Unset keeps the server default;
+    /// a value different from the loaded model's context forces a reload.
+    pub num_ctx: Option<u32>,
     pub emoji: bool,
     pub one_line: bool,
     pub language: String,
     pub diff_mode: String,
+    /// Git pathspec patterns whose changes are never sent to the model.
+    pub exclude: Vec<String>,
+    /// Page the staged diff before generating in the interactive flow.
+    pub show_diff: bool,
 }
-
-const CONFIG_KEYS: &[&str] = &[
-    "provider",
-    "model",
-    "api_url",
-    "api_key",
-    "max_input_tokens",
-    "emoji",
-    "one_line",
-    "language",
-    "diff_mode",
-];
 
 impl Default for Config {
     fn default() -> Self {
@@ -36,25 +39,84 @@ impl Default for Config {
             api_url: None,
             api_key: None,
             max_input_tokens: 4096,
+            max_output_tokens: 512,
+            temperature: 0.2,
+            timeout_secs: 120,
+            num_ctx: None,
             emoji: false,
             one_line: false,
             language: "en".to_string(),
             diff_mode: "auto".to_string(),
+            exclude: Vec::new(),
+            show_diff: true,
         }
     }
 }
 
-/// Returns ~/.config/acm/config.toml
-pub fn config_path() -> PathBuf {
-    dirs::config_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("acm")
-        .join("config.toml")
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Kind {
+    Str,
+    Bool,
+    UInt,
+    Float,
+    List,
+}
+
+/// Every config key with its value type. `config set`, `config unset` and the
+/// `ACM_<KEY>` environment overrides are all driven by this table.
+const KEYS: &[(&str, Kind)] = &[
+    ("provider", Kind::Str),
+    ("model", Kind::Str),
+    ("api_url", Kind::Str),
+    ("api_key", Kind::Str),
+    ("max_input_tokens", Kind::UInt),
+    ("max_output_tokens", Kind::UInt),
+    ("temperature", Kind::Float),
+    ("timeout_secs", Kind::UInt),
+    ("num_ctx", Kind::UInt),
+    ("emoji", Kind::Bool),
+    ("one_line", Kind::Bool),
+    ("language", Kind::Str),
+    ("diff_mode", Kind::Str),
+    ("exclude", Kind::List),
+    ("show_diff", Kind::Bool),
+];
+
+fn key_kind(key: &str) -> Option<Kind> {
+    KEYS.iter().find(|(k, _)| *k == key).map(|(_, kind)| *kind)
+}
+
+fn known_keys() -> String {
+    KEYS.iter().map(|(k, _)| *k).collect::<Vec<_>>().join(", ")
+}
+
+/// Default base URL for a provider. Used to decide whether a stored `api_url`
+/// is just the default (and can be dropped when the provider changes).
+pub fn default_api_url(provider: &str) -> Option<&'static str> {
+    match provider {
+        "ollama" => Some("http://localhost:11434"),
+        "openai" => Some("https://api.openai.com"),
+        _ => None,
+    }
+}
+
+/// Config file location: `$ACM_CONFIG`, else `<config dir>/acm/config.toml`
+/// (`~/.config` on Linux, `~/Library/Application Support` on macOS,
+/// `%APPDATA%` on Windows).
+pub fn config_path() -> Result<PathBuf> {
+    if let Ok(p) = std::env::var("ACM_CONFIG")
+        && !p.trim().is_empty()
+    {
+        return Ok(PathBuf::from(p));
+    }
+    let dir = dirs::config_dir()
+        .context("cannot determine the user config directory; set ACM_CONFIG to a file path")?;
+    Ok(dir.join("acm").join("config.toml"))
 }
 
 /// Load config from a specific path. Returns defaults if file is missing.
-/// Returns a clear error if the file exists but is invalid TOML.
-pub fn load_from_path(path: &PathBuf) -> Result<Config> {
+/// Returns a clear error if the file exists but is invalid.
+pub fn load_from_path(path: &Path) -> Result<Config> {
     if !path.exists() {
         return Ok(Config::default());
     }
@@ -62,139 +124,220 @@ pub fn load_from_path(path: &PathBuf) -> Result<Config> {
         .with_context(|| format!("Failed to read config file: {}", path.display()))?;
     let cfg: Config = toml::from_str(&content)
         .map_err(|e| anyhow::anyhow!("Invalid TOML in config file: {}: {e}", path.display()))?;
-    validate(cfg)
+    validate(cfg).with_context(|| format!("Invalid config file: {}", path.display()))
 }
 
-/// Load config from default path + apply env overrides.
+/// Load config from the default path and apply `ACM_*` environment overrides.
 pub fn load() -> Result<Config> {
-    let path = config_path();
-    let mut cfg = load_from_path(&path)?;
-    apply_env_overrides(&mut cfg);
+    let cfg = load_from_path(&config_path()?)?;
+    let cfg = apply_overrides(cfg, |var| std::env::var(var).ok())?;
     validate(cfg)
 }
 
-/// Apply all ACM_* environment variable overrides to the config.
-pub fn apply_env_overrides(cfg: &mut Config) {
-    let overrides: &[(&str, Option<String>)] = &[
-        ("provider", std::env::var("ACM_PROVIDER").ok()),
-        ("model", std::env::var("ACM_MODEL").ok()),
-        ("api_url", std::env::var("ACM_API_URL").ok()),
-        ("api_key", std::env::var("ACM_API_KEY").ok()),
-        ("diff_mode", std::env::var("ACM_DIFF_MODE").ok()),
-        ("language", std::env::var("ACM_LANGUAGE").ok()),
-        (
-            "max_input_tokens",
-            std::env::var("ACM_MAX_INPUT_TOKENS").ok(),
-        ),
-        ("emoji", std::env::var("ACM_EMOJI").ok()),
-        ("one_line", std::env::var("ACM_ONE_LINE").ok()),
-    ];
-    for (key, value) in overrides {
-        apply_env_override(cfg, key, value.as_deref());
+fn env_var_name(key: &str) -> String {
+    format!("ACM_{}", key.to_uppercase())
+}
+
+/// Apply `ACM_<KEY>` overrides. `lookup` returns the variable's value, which
+/// keeps this testable without touching the process environment.
+///
+/// An empty value means "no override". An unparsable value is an error naming
+/// the variable — the same strictness the config file gets.
+pub fn apply_overrides(cfg: Config, lookup: impl Fn(&str) -> Option<String>) -> Result<Config> {
+    let mut table = toml::Table::try_from(&cfg).context("failed to serialize config")?;
+    let mut changed = false;
+    for (key, kind) in KEYS {
+        let var = env_var_name(key);
+        let Some(raw) = lookup(&var) else { continue };
+        if raw.trim().is_empty() {
+            continue;
+        }
+        let value = parse_value(*kind, &raw).with_context(|| format!("invalid {var}"))?;
+        table.insert(key.to_string(), value);
+        changed = true;
     }
+    if !changed {
+        return Ok(cfg);
+    }
+    table
+        .try_into::<Config>()
+        .context("invalid ACM_* environment override")
+}
+
+fn parse_bool(raw: &str) -> Result<bool> {
+    match raw.trim().to_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" => Ok(true),
+        "false" | "0" | "no" | "off" => Ok(false),
+        other => bail!("expected true/false (or 1/0, yes/no, on/off), got \"{other}\""),
+    }
+}
+
+fn parse_value(kind: Kind, raw: &str) -> Result<toml::Value> {
+    let trimmed = raw.trim();
+    Ok(match kind {
+        Kind::Str => toml::Value::String(trimmed.to_string()),
+        Kind::Bool => toml::Value::Boolean(parse_bool(trimmed)?),
+        Kind::UInt => {
+            let n: u64 = trimmed
+                .parse()
+                .with_context(|| format!("expected a whole number, got \"{trimmed}\""))?;
+            let n = i64::try_from(n).context("number too large")?;
+            toml::Value::Integer(n)
+        }
+        Kind::Float => {
+            let f: f64 = trimmed
+                .parse()
+                .with_context(|| format!("expected a number, got \"{trimmed}\""))?;
+            if !f.is_finite() {
+                bail!("expected a finite number, got \"{trimmed}\"");
+            }
+            toml::Value::Float(f)
+        }
+        Kind::List => toml::Value::Array(
+            trimmed
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| toml::Value::String(s.to_string()))
+                .collect(),
+        ),
+    })
 }
 
 fn validate(cfg: Config) -> Result<Config> {
     match cfg.provider.as_str() {
         "ollama" | "openai" => {}
-        other => anyhow::bail!("unknown provider: {other}. Use \"ollama\" or \"openai\"."),
+        other => bail!("unknown provider: {other}. Use \"ollama\" or \"openai\"."),
     }
 
     match cfg.diff_mode.as_str() {
         "auto" | "full" | "compact" | "budgeted" | "stat" => {}
-        other => anyhow::bail!(
+        other => bail!(
             "unknown diff_mode: {other}. Use \"auto\", \"full\", \"compact\", \"budgeted\", or \"stat\"."
         ),
     }
 
-    if cfg.max_input_tokens == 0 {
-        anyhow::bail!("max_input_tokens must be greater than 0");
+    if cfg.max_input_tokens < 512 {
+        bail!("max_input_tokens must be at least 512");
+    }
+    if cfg.max_output_tokens < 16 {
+        bail!("max_output_tokens must be at least 16");
+    }
+    if !(0.0..=2.0).contains(&cfg.temperature) {
+        bail!("temperature must be between 0 and 2");
+    }
+    if cfg.timeout_secs == 0 {
+        bail!("timeout_secs must be greater than 0");
+    }
+    if let Some(n) = cfg.num_ctx
+        && n < 512
+    {
+        bail!("num_ctx must be at least 512");
+    }
+    if cfg.model.trim().is_empty() {
+        bail!("model must not be empty");
+    }
+    if cfg.exclude.iter().any(|p| p.trim().is_empty()) {
+        bail!("exclude patterns must not be empty");
     }
 
     Ok(cfg)
 }
 
-/// Apply a single environment variable override to the config (testable).
-pub fn apply_env_override(cfg: &mut Config, key: &str, value: Option<&str>) {
-    let Some(v) = value else { return };
-    match key {
-        "provider" => cfg.provider = v.to_string(),
-        "model" => cfg.model = v.to_string(),
-        "api_url" => cfg.api_url = Some(v.to_string()),
-        "api_key" => cfg.api_key = Some(v.to_string()),
-        "diff_mode" => cfg.diff_mode = v.to_string(),
-        "language" => cfg.language = v.to_string(),
-        "max_input_tokens" => {
-            if let Ok(n) = v.parse::<usize>() {
-                cfg.max_input_tokens = n;
-            }
-        }
-        "emoji" => {
-            if let Ok(b) = v.parse::<bool>() {
-                cfg.emoji = b;
-            }
-        }
-        "one_line" => {
-            if let Ok(b) = v.parse::<bool>() {
-                cfg.one_line = b;
-            }
-        }
-        _ => {}
+fn read_table(path: &Path) -> Result<toml::Table> {
+    if !path.exists() {
+        return Ok(toml::Table::new());
     }
+    let existing = std::fs::read_to_string(path)
+        .with_context(|| format!("Failed to read config file: {}", path.display()))?;
+    if existing.trim().is_empty() {
+        return Ok(toml::Table::new());
+    }
+    toml::from_str(&existing)
+        .with_context(|| format!("Invalid TOML in config file: {}", path.display()))
 }
 
-/// Read existing TOML file at path, set key=value, write back.
-/// Creates parent directories if missing.
-/// Preserves types: bool for "true"/"false", integer for numeric strings, string otherwise.
-pub fn set_value(path: &PathBuf, key: &str, value: &str) -> Result<()> {
-    if !CONFIG_KEYS.contains(&key) {
-        anyhow::bail!("unknown config key: {key}");
-    }
-
-    // Create parent dirs if needed
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("Failed to create directories for: {}", path.display()))?;
-    }
-
-    // Read existing TOML or start fresh
-    let existing = if path.exists() {
-        std::fs::read_to_string(path)
-            .with_context(|| format!("Failed to read config file: {}", path.display()))?
-    } else {
-        String::new()
-    };
-
-    let mut table: toml::Table = if existing.is_empty() {
-        toml::Table::new()
-    } else {
-        toml::from_str(&existing)
-            .with_context(|| format!("Invalid TOML in config file: {}", path.display()))?
-    };
-
-    // Determine value type: bool, integer, or string
-    let toml_value = if value == "true" {
-        toml::Value::Boolean(true)
-    } else if value == "false" {
-        toml::Value::Boolean(false)
-    } else if let Ok(n) = value.parse::<i64>() {
-        toml::Value::Integer(n)
-    } else {
-        toml::Value::String(value.to_string())
-    };
-
-    table.insert(key.to_string(), toml_value);
-
-    let output =
-        toml::to_string_pretty(&table).with_context(|| "Failed to serialize config to TOML")?;
-    let cfg: Config =
-        toml::from_str(&output).with_context(|| format!("Invalid config value for key: {key}"))?;
+/// Validate the table as a config, then write it atomically with owner-only
+/// permissions (the file may hold an API key).
+fn write_table(path: &Path, table: &toml::Table) -> Result<()> {
+    let output = toml::to_string_pretty(table).context("Failed to serialize config to TOML")?;
+    let cfg: Config = toml::from_str(&output).context("Invalid config value")?;
     validate(cfg)?;
 
-    std::fs::write(path, output)
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    std::fs::create_dir_all(parent)
+        .with_context(|| format!("Failed to create directories for: {}", path.display()))?;
+    // NamedTempFile is created 0600 on unix; persist() renames it into place.
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)
+        .with_context(|| format!("Failed to create a temporary file in {}", parent.display()))?;
+    tmp.write_all(output.as_bytes())?;
+    tmp.flush()?;
+    tmp.persist(path)
         .with_context(|| format!("Failed to write config file: {}", path.display()))?;
-
     Ok(())
+}
+
+/// Set `key` to `raw` in the config file at `path`, typed by the key's schema.
+/// Returns an optional note for the user (e.g. a dropped `api_url`).
+pub fn set_value(path: &Path, key: &str, raw: &str) -> Result<Option<String>> {
+    let Some(kind) = key_kind(key) else {
+        bail!("unknown config key: {key}. Known keys: {}", known_keys());
+    };
+    let value = parse_value(kind, raw).with_context(|| format!("invalid value for {key}"))?;
+    let mut table = read_table(path)?;
+    let mut note = None;
+
+    if key == "provider" {
+        let old_provider = table
+            .get("provider")
+            .and_then(|v| v.as_str())
+            .unwrap_or("ollama")
+            .to_string();
+        let new_provider = value.as_str().unwrap_or_default();
+        let stored_url = table.get("api_url").and_then(|v| v.as_str());
+        if new_provider != old_provider
+            && let (Some(url), Some(default)) = (stored_url, default_api_url(&old_provider))
+            && url.trim_end_matches('/') == default
+        {
+            table.remove("api_url");
+            note = Some(format!(
+                "removed api_url (it was the {old_provider} default, {default})"
+            ));
+        }
+    }
+
+    table.insert(key.to_string(), value);
+    write_table(path, &table)?;
+    Ok(note)
+}
+
+/// Remove `key` from the config file so its default applies again.
+/// Returns whether the key was present.
+pub fn unset_value(path: &Path, key: &str) -> Result<bool> {
+    if key_kind(key).is_none() {
+        bail!("unknown config key: {key}. Known keys: {}", known_keys());
+    }
+    if !path.exists() {
+        return Ok(false);
+    }
+    let mut table = read_table(path)?;
+    let present = table.remove(key).is_some();
+    if present {
+        write_table(path, &table)?;
+    }
+    Ok(present)
+}
+
+/// The value to echo after `config set`; secrets are masked.
+pub fn display_value(key: &str, raw: &str) -> String {
+    if key == "api_key" {
+        "(set)".to_string()
+    } else {
+        raw.trim().to_string()
+    }
 }
 
 /// Return a human-readable display string, masking api_key.
@@ -203,30 +346,61 @@ pub fn display(cfg: &Config) -> String {
         Some(_) => "(set)".to_string(),
         None => "(not set)".to_string(),
     };
-    let api_url_display = cfg.api_url.as_deref().unwrap_or("(not set)").to_string();
+    let api_url_display = match &cfg.api_url {
+        Some(url) => url.clone(),
+        None => format!(
+            "(not set, default {})",
+            default_api_url(&cfg.provider).unwrap_or("-")
+        ),
+    };
+    let num_ctx_display = cfg
+        .num_ctx
+        .map(|n| n.to_string())
+        .unwrap_or_else(|| "(not set, server default)".to_string());
+    let exclude_display = if cfg.exclude.is_empty() {
+        "(none)".to_string()
+    } else {
+        cfg.exclude.join(", ")
+    };
 
-    format!(
-        "provider         = {}\nmodel            = {}\napi_url          = {}\napi_key          = {}\nmax_input_tokens = {}\nemoji            = {}\none_line         = {}\nlanguage         = {}\ndiff_mode        = {}",
-        cfg.provider,
-        cfg.model,
-        api_url_display,
-        api_key_display,
-        cfg.max_input_tokens,
-        cfg.emoji,
-        cfg.one_line,
-        cfg.language,
-        cfg.diff_mode,
-    )
+    let rows: [(&str, String); 15] = [
+        ("provider", cfg.provider.clone()),
+        ("model", cfg.model.clone()),
+        ("api_url", api_url_display),
+        ("api_key", api_key_display),
+        ("max_input_tokens", cfg.max_input_tokens.to_string()),
+        ("max_output_tokens", cfg.max_output_tokens.to_string()),
+        ("temperature", cfg.temperature.to_string()),
+        ("timeout_secs", cfg.timeout_secs.to_string()),
+        ("num_ctx", num_ctx_display),
+        ("emoji", cfg.emoji.to_string()),
+        ("one_line", cfg.one_line.to_string()),
+        ("language", cfg.language.clone()),
+        ("diff_mode", cfg.diff_mode.clone()),
+        ("exclude", exclude_display),
+        ("show_diff", cfg.show_diff.to_string()),
+    ];
+    rows.iter()
+        .map(|(k, v)| format!("{k:<17}= {v}"))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
     use std::io::Write;
     use tempfile::NamedTempFile;
     use tempfile::TempDir;
 
-    // ── 1. Default values are Ollama-first ──────────────────────────────────
+    fn env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let map: HashMap<String, String> = pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        move |k| map.get(k).cloned()
+    }
 
     #[test]
     fn test_default_config_ollama_first() {
@@ -236,76 +410,70 @@ mod tests {
         assert!(cfg.api_url.is_none());
         assert!(cfg.api_key.is_none());
         assert_eq!(cfg.max_input_tokens, 4096);
+        assert_eq!(cfg.max_output_tokens, 512);
+        assert_eq!(cfg.timeout_secs, 120);
+        assert!(cfg.num_ctx.is_none());
         assert!(!cfg.emoji);
         assert!(!cfg.one_line);
         assert_eq!(cfg.language, "en");
         assert_eq!(cfg.diff_mode, "auto");
+        assert!(cfg.exclude.is_empty());
+        assert!(cfg.show_diff);
     }
-
-    // ── 2. Partial TOML parsing — unset fields fall back to defaults ────────
 
     #[test]
     fn test_partial_toml_parsing() {
-        let toml_str = r#"
-provider = "openai"
-model = "gpt-4o"
-"#;
+        let toml_str = "provider = \"openai\"\nmodel = \"gpt-4o\"\n";
         let cfg: Config = toml::from_str(toml_str).expect("should parse");
         assert_eq!(cfg.provider, "openai");
         assert_eq!(cfg.model, "gpt-4o");
-        // Fields not in the TOML must come from Default
         assert_eq!(cfg.max_input_tokens, 4096);
         assert_eq!(cfg.language, "en");
         assert!(!cfg.emoji);
     }
-
-    // ── 3. Loading from a TOML file ─────────────────────────────────────────
 
     #[test]
     fn test_load_from_toml_file() {
         let mut f = NamedTempFile::new().unwrap();
         writeln!(
             f,
-            r#"provider = "openai"
-model = "gpt-4o"
-api_key = "sk-test"
-max_input_tokens = 8192
-emoji = true
-"#
+            "provider = \"openai\"\nmodel = \"gpt-4o\"\napi_key = \"sk-test\"\nmax_input_tokens = 8192\nemoji = true\nexclude = [\"*.lock\"]"
         )
         .unwrap();
-        let cfg = load_from_path(&f.path().to_path_buf()).unwrap();
+        let cfg = load_from_path(f.path()).unwrap();
         assert_eq!(cfg.provider, "openai");
-        assert_eq!(cfg.model, "gpt-4o");
         assert_eq!(cfg.api_key.as_deref(), Some("sk-test"));
         assert_eq!(cfg.max_input_tokens, 8192);
         assert!(cfg.emoji);
+        assert_eq!(cfg.exclude, vec!["*.lock".to_string()]);
     }
-
-    // ── 4. Missing file returns defaults ────────────────────────────────────
 
     #[test]
     fn test_missing_file_returns_defaults() {
-        let path = PathBuf::from("/tmp/acm_nonexistent_config_xyz.toml");
-        let cfg = load_from_path(&path).unwrap();
-        assert_eq!(cfg.provider, "ollama");
-        assert_eq!(cfg.model, "llama3");
+        let dir = TempDir::new().unwrap();
+        let cfg = load_from_path(&dir.path().join("missing.toml")).unwrap();
+        assert_eq!(cfg, Config::default());
     }
 
-    // ── 5. Env var overrides ─────────────────────────────────────────────────
-
     #[test]
-    fn test_env_var_overrides() {
-        let mut cfg = Config::default();
-        apply_env_override(&mut cfg, "provider", Some("openai"));
-        apply_env_override(&mut cfg, "model", Some("gpt-4o-mini"));
-        apply_env_override(&mut cfg, "api_key", Some("sk-test-123"));
-        apply_env_override(&mut cfg, "max_input_tokens", Some("16384"));
-        apply_env_override(&mut cfg, "emoji", Some("true"));
-        apply_env_override(&mut cfg, "one_line", Some("true"));
-        apply_env_override(&mut cfg, "language", Some("ro"));
-        apply_env_override(&mut cfg, "diff_mode", Some("staged"));
-
+    fn env_overrides_are_typed_by_key() {
+        let cfg = apply_overrides(
+            Config::default(),
+            env(&[
+                ("ACM_PROVIDER", "openai"),
+                ("ACM_MODEL", "gpt-4o-mini"),
+                ("ACM_API_KEY", "sk-test-123"),
+                ("ACM_MAX_INPUT_TOKENS", "16384"),
+                ("ACM_EMOJI", "1"),
+                ("ACM_ONE_LINE", "yes"),
+                ("ACM_LANGUAGE", "ro"),
+                ("ACM_TEMPERATURE", "0.7"),
+                ("ACM_EXCLUDE", "*.lock, dist/*"),
+                ("ACM_SHOW_DIFF", "off"),
+                ("ACM_NUM_CTX", "8192"),
+            ]),
+        )
+        .unwrap();
         assert_eq!(cfg.provider, "openai");
         assert_eq!(cfg.model, "gpt-4o-mini");
         assert_eq!(cfg.api_key.as_deref(), Some("sk-test-123"));
@@ -313,33 +481,45 @@ emoji = true
         assert!(cfg.emoji);
         assert!(cfg.one_line);
         assert_eq!(cfg.language, "ro");
-        assert_eq!(cfg.diff_mode, "staged");
+        assert!((cfg.temperature - 0.7).abs() < 1e-9);
+        assert_eq!(
+            cfg.exclude,
+            vec!["*.lock".to_string(), "dist/*".to_string()]
+        );
+        assert!(!cfg.show_diff);
+        assert_eq!(cfg.num_ctx, Some(8192));
     }
 
     #[test]
-    fn test_env_override_none_is_noop() {
-        let mut cfg = Config::default();
-        apply_env_override(&mut cfg, "provider", None);
-        assert_eq!(cfg.provider, "ollama"); // unchanged
+    fn empty_env_value_is_no_override() {
+        let cfg = apply_overrides(
+            Config::default(),
+            env(&[("ACM_API_URL", ""), ("ACM_MODEL", "  ")]),
+        )
+        .unwrap();
+        assert_eq!(cfg, Config::default());
     }
 
-    // ── 6. Invalid TOML gives a clear error mentioning the file path ─────────
+    #[test]
+    fn invalid_env_value_is_an_error_naming_the_variable() {
+        let err = apply_overrides(Config::default(), env(&[("ACM_EMOJI", "maybe")])).unwrap_err();
+        assert!(format!("{err:#}").contains("ACM_EMOJI"), "{err:#}");
+        let err =
+            apply_overrides(Config::default(), env(&[("ACM_MAX_INPUT_TOKENS", "8k")])).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("ACM_MAX_INPUT_TOKENS"),
+            "{err:#}"
+        );
+    }
 
     #[test]
     fn test_invalid_toml_error_mentions_file() {
         let mut f = NamedTempFile::new().unwrap();
         writeln!(f, "this is not = valid toml ][[[").unwrap();
-        let err = load_from_path(&f.path().to_path_buf()).unwrap_err();
-        let msg = err.to_string();
-        // The error chain must mention the file path
+        let err = load_from_path(f.path()).unwrap_err();
         let path_str = f.path().to_string_lossy().to_string();
-        assert!(
-            msg.contains(&path_str),
-            "Error should mention the file path. Got: {msg}"
-        );
+        assert!(err.to_string().contains(&path_str), "Got: {err}");
     }
-
-    // ── 7. set_value writes key=value to TOML ───────────────────────────────
 
     #[test]
     fn test_set_value_writes_to_toml() {
@@ -350,56 +530,105 @@ emoji = true
         set_value(&path, "model", "gpt-4o").unwrap();
         set_value(&path, "emoji", "true").unwrap();
         set_value(&path, "max_input_tokens", "8192").unwrap();
+        set_value(&path, "exclude", "*.lock,dist/*").unwrap();
 
         let cfg = load_from_path(&path).unwrap();
         assert_eq!(cfg.provider, "openai");
         assert_eq!(cfg.model, "gpt-4o");
         assert!(cfg.emoji);
         assert_eq!(cfg.max_input_tokens, 8192);
+        assert_eq!(cfg.exclude.len(), 2);
     }
 
     #[test]
-    fn test_set_value_preserves_types() {
+    fn set_value_types_by_key_not_by_value() {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("config.toml");
 
+        // Numeric-looking strings stay strings for string keys.
+        set_value(&path, "model", "123").unwrap();
+        set_value(&path, "api_key", "4567").unwrap();
         set_value(&path, "emoji", "true").unwrap();
         set_value(&path, "max_input_tokens", "4096").unwrap();
-        set_value(&path, "provider", "ollama").unwrap();
 
         let content = std::fs::read_to_string(&path).unwrap();
-        // bool should not be quoted
-        assert!(content.contains("emoji = true"), "Expected bool: {content}");
-        // integer should not be quoted
-        assert!(
-            content.contains("max_input_tokens = 4096"),
-            "Expected integer: {content}"
-        );
-        // string should be quoted
-        assert!(
-            content.contains("provider = \"ollama\""),
-            "Expected quoted string: {content}"
-        );
+        assert!(content.contains("model = \"123\""), "{content}");
+        assert!(content.contains("emoji = true"), "{content}");
+        assert!(content.contains("max_input_tokens = 4096"), "{content}");
+        let cfg = load_from_path(&path).unwrap();
+        assert_eq!(cfg.model, "123");
+        assert_eq!(cfg.api_key.as_deref(), Some("4567"));
     }
 
-    // ── 8. set_value creates file and parent dirs if missing ────────────────
+    #[test]
+    fn set_value_rejects_wrongly_typed_values() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("config.toml");
+        assert!(set_value(&path, "emoji", "maybe").is_err());
+        assert!(set_value(&path, "max_input_tokens", "-1").is_err());
+        assert!(!path.exists(), "nothing may be written on a rejected value");
+    }
 
     #[test]
     fn test_set_value_creates_parent_dirs() {
         let dir = TempDir::new().unwrap();
         let nested_path = dir.path().join("deep").join("nested").join("config.toml");
-
-        // The parent dirs do not exist yet
-        assert!(!nested_path.parent().unwrap().exists());
-
         set_value(&nested_path, "provider", "ollama").unwrap();
-
-        assert!(nested_path.exists(), "Config file should have been created");
-        let cfg = load_from_path(&nested_path).unwrap();
-        assert_eq!(cfg.provider, "ollama");
+        assert!(nested_path.exists());
+        assert_eq!(load_from_path(&nested_path).unwrap().provider, "ollama");
     }
 
-    // ── 9. display() masks api_key ───────────────────────────────────────────
+    #[cfg(unix)]
+    #[test]
+    fn config_file_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "model = \"x\"\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        set_value(&path, "api_key", "sk-secret").unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode, 0o600,
+            "config holding a key must be 0600, got {mode:o}"
+        );
+    }
+
+    #[test]
+    fn unset_value_restores_default() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("config.toml");
+        set_value(&path, "api_url", "http://example:1234").unwrap();
+        assert!(unset_value(&path, "api_url").unwrap());
+        assert!(!unset_value(&path, "api_url").unwrap());
+        assert!(load_from_path(&path).unwrap().api_url.is_none());
+        assert!(unset_value(&path, "nope").is_err());
+    }
+
+    #[test]
+    fn switching_provider_drops_the_old_default_url() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("config.toml");
+        set_value(&path, "provider", "ollama").unwrap();
+        set_value(&path, "api_url", "http://localhost:11434/").unwrap();
+
+        let note = set_value(&path, "provider", "openai").unwrap();
+        assert!(note.is_some());
+        let cfg = load_from_path(&path).unwrap();
+        assert_eq!(cfg.provider, "openai");
+        assert!(cfg.api_url.is_none());
+    }
+
+    #[test]
+    fn switching_provider_keeps_a_custom_url() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("config.toml");
+        set_value(&path, "api_url", "http://gpu-box:11434").unwrap();
+        let note = set_value(&path, "provider", "openai").unwrap();
+        assert!(note.is_none());
+        let cfg = load_from_path(&path).unwrap();
+        assert_eq!(cfg.api_url.as_deref(), Some("http://gpu-box:11434"));
+    }
 
     #[test]
     fn test_display_masks_api_key() {
@@ -408,78 +637,95 @@ emoji = true
             ..Config::default()
         };
         let out = display(&cfg);
-        assert!(
-            !out.contains("super-secret-key"),
-            "api_key must not appear in display output"
-        );
-        assert!(out.contains("(set)"), "Should show '(set)' for api_key");
+        assert!(!out.contains("super-secret-key"));
+        assert!(out.contains("(set)"));
+        assert_eq!(display_value("api_key", "super-secret-key"), "(set)");
+        assert_eq!(display_value("model", " x "), "x");
     }
 
     #[test]
     fn test_display_shows_not_set_when_no_api_key() {
-        let cfg = Config::default();
-        let out = display(&cfg);
-        assert!(
-            out.contains("(not set)"),
-            "Should show '(not set)' when api_key is None"
-        );
+        let out = display(&Config::default());
+        assert!(out.contains("(not set)"));
+        assert!(out.contains("show_diff"));
     }
 
     #[test]
     fn test_load_rejects_unknown_provider() {
         let mut f = NamedTempFile::new().unwrap();
         writeln!(f, r#"provider = "anthropic""#).unwrap();
-        let err = load_from_path(&f.path().to_path_buf()).unwrap_err();
-        assert!(
-            err.to_string().contains("unknown provider"),
-            "Expected provider validation error, got: {err}"
-        );
+        let err = load_from_path(f.path()).unwrap_err();
+        assert!(format!("{err:#}").contains("unknown provider"), "{err:#}");
     }
 
     #[test]
     fn test_budgeted_diff_mode_accepted() {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("config.toml");
-
         set_value(&path, "diff_mode", "budgeted").unwrap();
-        let cfg = load_from_path(&path).unwrap();
-        assert_eq!(cfg.diff_mode, "budgeted");
+        assert_eq!(load_from_path(&path).unwrap().diff_mode, "budgeted");
     }
 
     #[test]
     fn test_set_value_rejects_invalid_diff_mode() {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("config.toml");
-
         let err = set_value(&path, "diff_mode", "staged").unwrap_err();
-        assert!(
-            err.to_string().contains("unknown diff_mode"),
-            "Expected diff_mode validation error, got: {err}"
-        );
+        assert!(format!("{err:#}").contains("unknown diff_mode"), "{err:#}");
     }
 
     #[test]
     fn test_set_value_rejects_unknown_key() {
         let dir = TempDir::new().unwrap();
-        let path = dir.path().join("config.toml");
-
-        let err = set_value(&path, "modle", "gpt-4o").unwrap_err();
-        assert!(
-            err.to_string().contains("unknown config key"),
-            "Expected unknown key validation error, got: {err}"
-        );
+        let err = set_value(&dir.path().join("c.toml"), "modle", "gpt-4o").unwrap_err();
+        assert!(err.to_string().contains("unknown config key"), "{err}");
     }
 
     #[test]
     fn test_load_rejects_unknown_key() {
         let mut f = NamedTempFile::new().unwrap();
         writeln!(f, r#"modle = "gpt-4o""#).unwrap();
+        let err = load_from_path(f.path()).unwrap_err();
+        assert!(err.to_string().contains("unknown field"), "{err}");
+    }
 
-        let err = load_from_path(&f.path().to_path_buf()).unwrap_err();
-        assert!(
-            err.to_string().contains("unknown field")
-                || err.to_string().contains("unknown config key"),
-            "Expected unknown key validation error, got: {err}"
-        );
+    #[test]
+    fn validation_bounds() {
+        let bad = [
+            Config {
+                max_input_tokens: 100,
+                ..Config::default()
+            },
+            Config {
+                temperature: 3.0,
+                ..Config::default()
+            },
+            Config {
+                timeout_secs: 0,
+                ..Config::default()
+            },
+            Config {
+                num_ctx: Some(10),
+                ..Config::default()
+            },
+            Config {
+                exclude: vec![" ".into()],
+                ..Config::default()
+            },
+        ];
+        for cfg in bad {
+            assert!(validate(cfg.clone()).is_err(), "should reject {cfg:?}");
+        }
+    }
+
+    #[test]
+    fn every_key_has_an_env_var_and_round_trips() {
+        for (key, _) in KEYS {
+            assert!(env_var_name(key).starts_with("ACM_"));
+        }
+        // Default config serializes to a table that deserializes back.
+        let table = toml::Table::try_from(Config::default()).unwrap();
+        let back: Config = table.try_into().unwrap();
+        assert_eq!(back, Config::default());
     }
 }

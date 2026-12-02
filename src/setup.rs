@@ -59,7 +59,7 @@ pub async fn run() -> Result<()> {
     }
 
     // 6. Save config
-    let path = config::config_path();
+    let path = config::config_path()?;
     config::set_value(&path, "provider", &provider)?;
     config::set_value(&path, "model", &model)?;
     config::set_value(&path, "api_url", &api_url)?;

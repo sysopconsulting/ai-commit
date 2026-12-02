@@ -123,8 +123,15 @@ enum ConfigAction {
         /// Key=value pair
         pair: String,
     },
-    /// Show current config
+    /// Remove a config value so its default applies again
+    Unset {
+        /// Config key
+        key: String,
+    },
+    /// Show current config (file values plus ACM_* overrides)
     Show,
+    /// Print the config file path
+    Path,
 }
 
 #[derive(Subcommand)]
@@ -343,8 +350,23 @@ async fn main() -> Result<()> {
         Some(Command::Config { action }) => match action {
             ConfigAction::Set { pair } => {
                 let (key, value) = pair.split_once('=').context("expected key=value format")?;
-                config::set_value(&config::config_path(), key.trim(), value.trim())?;
-                eprintln!("set {} = {}", key.trim(), value.trim());
+                let key = key.trim();
+                let note = config::set_value(&config::config_path()?, key, value)?;
+                eprintln!("set {key} = {}", config::display_value(key, value));
+                if let Some(note) = note {
+                    eprintln!("{note}");
+                }
+            }
+            ConfigAction::Unset { key } => {
+                let key = key.trim();
+                if config::unset_value(&config::config_path()?, key)? {
+                    eprintln!("unset {key}");
+                } else {
+                    eprintln!("{key} was not set");
+                }
+            }
+            ConfigAction::Path => {
+                println!("{}", config::config_path()?.display());
             }
             ConfigAction::Show => {
                 let cfg = config::load()?;
