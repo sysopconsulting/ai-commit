@@ -1,14 +1,24 @@
 use std::path::Path;
 
+/// First path components that name a container rather than a module.
+const KNOWN_PREFIXES: &[&str] = &["src", "pkg", "libs", "apps", "lib", "packages", "crates"];
+/// Layout directories that say nothing about what changed.
+const LAYOUT_SEGMENTS: &[&str] = &["src", "lib"];
+/// Longer scopes eat into the 72-character header budget.
+const MAX_SCOPE_SEGMENTS: usize = 2;
+
 /// Auto-detect commit scope from staged file paths.
 ///
 /// Returns `None` if:
 /// - `files` is empty
 /// - any file is at the root level (no directory component)
-/// - there is no common directory prefix after stripping known top-level prefixes
+/// - there is no common directory prefix after stripping
 ///
-/// Known prefixes that are stripped from the first path component:
-/// `src`, `pkg`, `libs`, `apps`, `lib`, `packages`
+/// The common directory prefix loses a leading container (`src`, `pkg`,
+/// `lib`, `libs`, `apps`, `packages`, `crates`), then any `src`/`lib`
+/// layout segment, and is capped at two segments:
+/// `apps/web/src/components/*` → `web/components`,
+/// `crates/core/src/*` → `core`.
 pub fn detect_scope(files: &[String]) -> Option<String> {
     if files.is_empty() {
         return None;
@@ -17,17 +27,13 @@ pub fn detect_scope(files: &[String]) -> Option<String> {
     // Collect directory components for every file (filename is excluded).
     let dir_parts: Vec<Vec<String>> = files
         .iter()
-        .map(|f| {
-            let path = Path::new(f);
-            // parent() gives everything except the final component (the filename).
-            match path.parent() {
-                None => vec![],
-                Some(p) if p == Path::new("") => vec![],
-                Some(p) => p
-                    .components()
-                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
-                    .collect(),
-            }
+        .map(|f| match Path::new(f).parent() {
+            None => vec![],
+            Some(p) if p == Path::new("") => vec![],
+            Some(p) => p
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect(),
         })
         .collect();
 
@@ -47,25 +53,17 @@ pub fn detect_scope(files: &[String]) -> Option<String> {
         acc.min(shared)
     });
 
-    let common: Vec<&str> = first[..common_len].iter().map(|s| s.as_str()).collect();
+    let mut parts: Vec<&str> = first[..common_len].iter().map(String::as_str).collect();
+    if parts.first().is_some_and(|c| KNOWN_PREFIXES.contains(c)) {
+        parts.remove(0);
+    }
+    parts.retain(|p| !LAYOUT_SEGMENTS.contains(p));
+    parts.truncate(MAX_SCOPE_SEGMENTS);
 
-    // Strip a leading known prefix (first component only).
-    const KNOWN_PREFIXES: &[&str] = &["src", "pkg", "libs", "apps", "lib", "packages"];
-    let stripped: &[&str] = if common
-        .first()
-        .map(|c| KNOWN_PREFIXES.contains(c))
-        .unwrap_or(false)
-    {
-        &common[1..]
-    } else {
-        &common
-    };
-
-    if stripped.is_empty() {
+    if parts.is_empty() {
         return None;
     }
-
-    Some(stripped.join("/"))
+    Some(parts.join("/"))
 }
 
 #[cfg(test)]
@@ -152,6 +150,33 @@ mod tests {
                 "src/llm/providers/openai.rs"
             ])),
             Some("llm/providers".into())
+        );
+    }
+
+    #[test]
+    fn strips_layout_segments_and_caps_depth() {
+        assert_eq!(
+            detect_scope(&s(&[
+                "apps/web/src/components/Button.tsx",
+                "apps/web/src/components/Card.tsx"
+            ])),
+            Some("web/components".into())
+        );
+        assert_eq!(
+            detect_scope(&s(&["crates/core/src/a.rs", "crates/core/src/b.rs"])),
+            Some("core".into())
+        );
+        assert_eq!(
+            detect_scope(&s(&["a/b/c/d/x.txt", "a/b/c/d/y.txt"])),
+            Some("a/b".into())
+        );
+    }
+
+    #[test]
+    fn non_ascii_paths_are_used_as_is() {
+        assert_eq!(
+            detect_scope(&s(&["src/auth/ü.rs", "src/auth/ä.rs"])),
+            Some("auth".into())
         );
     }
 }
