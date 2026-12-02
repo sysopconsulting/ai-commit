@@ -200,7 +200,7 @@ fn warn_if_subject_too_long(message: &str) {
     if prompt::first_line_too_long(message) {
         let n = message.lines().next().unwrap_or_default().chars().count();
         eprintln!(
-            "  warning: subject is {n} characters (conventional limit is {}).",
+            "  warning: header line is {n} characters (conventional limit is {}).",
             prompt::MAX_SUBJECT_CHARS
         );
     }
@@ -306,7 +306,7 @@ async fn generate(cli: &Cli) -> Result<()> {
         };
 
         let streamed = ui::stream_message(&mut stream, show_thinking).await?;
-        let message = prompt::clean_message(&streamed.raw);
+        let message = prompt::finalize_message(&streamed.raw, &cfg);
         validate_generated_message(&message)?;
         warn_if_subject_too_long(&message);
 

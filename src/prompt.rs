@@ -1,5 +1,11 @@
 use crate::config::Config;
 
+/// Shared by both prompt builders so the two copies cannot drift.
+const HEADER_RULE: &str = "the whole header line (type, scope and subject) at most 72 characters";
+/// The emoji must follow "<type>: " so the header stays parseable by
+/// `is_commit_line`; a leading emoji is relocated by `clean_message` anyway.
+const EMOJI_RULE: &str = "Put one relevant emoji immediately after \": \", never before the type";
+
 /// Builds the system prompt sent to the LLM.
 /// Token-efficient, no few-shot examples.
 pub fn build_system_prompt(config: &Config, scope: Option<&str>) -> String {
@@ -15,7 +21,7 @@ pub fn build_system_prompt(config: &Config, scope: Option<&str>) -> String {
         format_rule.to_string(),
         "- Types: fix, feat, refactor, docs, test, chore, style, perf, build, ci".to_string(),
         "- Pick the type of the primary change — the reason this commit exists; feat or fix outweighs accompanying refactor/test/docs/chore work".to_string(),
-        "- Subject: imperative, lowercase, no period, max 72 chars, naming the primary change concretely".to_string(),
+        format!("- Subject: imperative, lowercase, no period, naming the primary change concretely; {HEADER_RULE}"),
         "- Never write vague subjects like \"update code\", \"improve handling\", \"various changes\"".to_string(),
         "- Describe only what the diff and file list show — never invent changes".to_string(),
     ];
@@ -38,9 +44,13 @@ pub fn build_system_prompt(config: &Config, scope: Option<&str>) -> String {
         "- Files marked (low-signal) are lockfiles or generated output; mention them only if nothing else changed"
             .to_string(),
     );
+    lines.push(
+        "- Files marked (withheld) had their content hidden; describe them by name only"
+            .to_string(),
+    );
 
     if config.emoji {
-        lines.push("- Prefix the subject with a relevant emoji".to_string());
+        lines.push(format!("- {EMOJI_RULE}"));
     }
 
     if config.language != "en" {
@@ -70,15 +80,15 @@ pub fn build_system_prompt(config: &Config, scope: Option<&str>) -> String {
 /// copies stay in agreement.
 pub fn build_trailing_instruction(config: &Config, scope: Option<&str>) -> String {
     let header = if scope.is_some() {
-        "Line 1: <type>(<scope>): <subject> — imperative, lowercase, at most 72 characters."
+        format!("Line 1: <type>(<scope>): <subject> — imperative, lowercase; {HEADER_RULE}.")
     } else {
-        "Line 1: <type>: <subject> — imperative, lowercase, at most 72 characters."
+        format!("Line 1: <type>: <subject> — imperative, lowercase; {HEADER_RULE}.")
     };
 
     let mut lines = vec![
         "--- end of diff ---".to_string(),
         "Write the conventional commit message for the staged changes above.".to_string(),
-        header.to_string(),
+        header,
     ];
 
     if config.one_line {
@@ -97,11 +107,7 @@ pub fn build_trailing_instruction(config: &Config, scope: Option<&str>) -> Strin
     }
 
     if config.emoji {
-        // The emoji must follow "<type>: " so the header stays parseable by
-        // is_commit_line — a leading emoji would fail validation.
-        lines.push(
-            "Place a relevant emoji immediately after \": \", not before the type.".to_string(),
-        );
+        lines.push(format!("{EMOJI_RULE}."));
     }
 
     if config.language != "en" {
@@ -205,6 +211,9 @@ pub(crate) fn could_be_think_tag_prefix(s: &str) -> bool {
 ///   conventional-commit line precedes it. A bare `<think>` sitting mid-line
 ///   after a valid header is prose (e.g. a bullet describing this very
 ///   feature), and stripping from it would destroy the message.
+/// * An **unmatched** closer counts when the rest of its line is empty or is
+///   itself a commit header (`reasoning</think>fix: x`), or when no commit
+///   header precedes it. `fix: handle a stray </think> closer` is prose.
 ///
 /// Known limitation: a literal *paired* mention inside prose
 /// (``- filter `<think>...</think>` spans``) is still stripped, mangling that
@@ -227,14 +236,30 @@ fn keep_reasoning_tags(text: &str, tags: Vec<(usize, usize, bool)>) -> Vec<(usiz
 
     tags.iter()
         .enumerate()
-        .filter(|(i, (start, _, closing))| {
-            if *closing || paired[*i] {
+        .filter(|(i, (start, end, closing))| {
+            if paired[*i] {
                 return true;
+            }
+            if *closing {
+                return closer_is_reasoning(text, *start, *end);
             }
             is_line_leading(text, *start) || !has_commit_line_before(text, *start)
         })
         .map(|(_, t)| *t)
         .collect()
+}
+
+fn closer_is_reasoning(text: &str, start: usize, end: usize) -> bool {
+    let line_end = text[end..]
+        .find('\n')
+        .map(|i| end + i)
+        .unwrap_or(text.len());
+    let rest = text[end..line_end].trim();
+    if rest.is_empty() || is_commit_line(rest) {
+        return true;
+    }
+    let line_start = text[..start].rfind('\n').map(|i| i + 1).unwrap_or(0);
+    !(has_commit_line_before(text, start) || is_commit_line(&text[line_start..start]))
 }
 
 /// True when only whitespace separates `pos` from the start of its line.
@@ -319,10 +344,15 @@ fn strip_wrapping_quotes(s: &str) -> &str {
     s
 }
 
+fn is_fence(line: &str) -> bool {
+    line.trim().starts_with("```")
+}
+
 /// Clean LLM output: strip reasoning blocks, wrapping quotes, code fences,
 /// preamble, and trailing commentary. Finds the first line that looks like a
 /// conventional commit and returns from there, discarding any surrounding
-/// prose the model may have added.
+/// prose the model may have added. A header preceded by an emoji
+/// (`✨ feat: x`) is rewritten to `feat: ✨ x`.
 pub fn clean_message(raw: &str) -> String {
     let without_think = strip_think_blocks(raw.trim());
     let raw = strip_wrapping_quotes(without_think.trim());
@@ -339,79 +369,135 @@ pub fn clean_message(raw: &str) -> String {
         raw
     };
 
-    let lines: Vec<&str> = unwrapped.lines().collect();
+    let mut lines: Vec<String> = unwrapped.lines().map(str::to_string).collect();
 
-    // Find first line that starts with a conventional commit type
-    if let Some(start) = lines.iter().position(|line| is_commit_line(line)) {
-        // Take from the commit line onwards
-        let mut result: Vec<&str> = Vec::new();
-        for &line in &lines[start..] {
-            // Drop stray fence lines (a fence opened before the preamble
-            // was stripped leaves its closing ``` behind)
-            if line.trim().starts_with("```") {
-                continue;
-            }
-            // Stop at trailing commentary (blank line followed by non-commit prose)
-            if !result.is_empty() && line.is_empty() {
-                // Check if what follows is a body or trailing commentary
-                let rest = &lines[start + result.len()..];
-                let next_non_empty = rest.iter().find(|l| !l.is_empty());
-                if let Some(next) = next_non_empty {
-                    // If next non-empty line looks like commentary (starts with
-                    // parenthetical, "Note:", "I ", etc.), stop here
-                    if is_commentary(next) {
-                        break;
-                    }
-                }
-            }
-            result.push(line);
+    let start = lines.iter().enumerate().find_map(|(i, line)| {
+        if is_commit_line(line) {
+            Some((i, None))
+        } else {
+            relocate_leading_emoji(line).map(|fixed| (i, Some(fixed)))
         }
-        result.join("\n").trim().to_string()
-    } else {
+    });
+    let Some((start, fixed)) = start else {
         // No conventional commit line found — return trimmed original as fallback
-        unwrapped.to_string()
+        return unwrapped.to_string();
+    };
+    if let Some(fixed) = fixed {
+        lines[start] = fixed;
     }
+
+    let mut result: Vec<&str> = Vec::new();
+    for (offset, line) in lines[start..].iter().enumerate() {
+        let separator = line.trim().is_empty() || is_fence(line);
+        // A blank line or a stray fence followed by commentary ends the
+        // message ("(Note: I used feat because...)").
+        if separator && !result.is_empty() {
+            let next = lines[start + offset + 1..]
+                .iter()
+                .find(|l| !l.trim().is_empty() && !is_fence(l));
+            if next.is_some_and(|n| is_commentary(n)) {
+                break;
+            }
+        }
+        // Drop stray fence lines (a fence opened before the preamble was
+        // stripped leaves its closing ``` behind).
+        if is_fence(line) {
+            continue;
+        }
+        result.push(line);
+    }
+    result.join("\n").trim().to_string()
 }
 
-/// True for a well-formed conventional-commit header:
+/// Byte offset of the subject in a well-formed conventional-commit header:
 /// `<type>` `("(" <scope> ")")?` `"!"?` `": "` `<subject>`.
 ///
 /// Stricter than a prefix check because `--yes` and hook mode commit whatever
-/// passes: `fix(broken subject`, `fix(: x` and a bare `fix:` are rejected.
-/// The optional `!` is the conventional-commits breaking-change marker
-/// (`feat!: ...`, `feat(api)!: ...`).
-fn is_commit_line(line: &str) -> bool {
-    let lower = line.trim().to_lowercase();
-    let Some(rest) = TYPES.iter().find_map(|t| {
-        lower
-            .strip_prefix(*t)
-            .filter(|r| r.starts_with([':', '(', '!']))
-    }) else {
-        return false;
-    };
+/// passes: `fix(broken subject`, `fix(: x`, `fix:x` and a bare `fix:` are
+/// rejected. The optional `!` is the conventional-commits breaking-change
+/// marker (`feat!: ...`, `feat(api)!: ...`). Types match case-insensitively.
+fn subject_start(line: &str) -> Option<usize> {
+    let t = line.trim_start();
+    let ty = TYPES.iter().find(|ty| {
+        t.get(..ty.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(ty))
+            && t[ty.len()..].starts_with([':', '(', '!'])
+    })?;
+    let mut rest = &t[ty.len()..];
 
     // Optional "(scope)" — must be non-empty and closed.
-    let rest = match rest.strip_prefix('(') {
-        Some(after_paren) => match after_paren.split_once(')') {
-            Some((scope, tail)) if !scope.trim().is_empty() && !scope.contains('(') => tail,
-            _ => return false,
-        },
-        None => rest,
-    };
+    if let Some(after_paren) = rest.strip_prefix('(') {
+        let (scope, tail) = after_paren.split_once(')')?;
+        if scope.trim().is_empty() || scope.contains('(') {
+            return None;
+        }
+        rest = tail;
+    }
 
     // Optional breaking-change marker.
-    let rest = rest.strip_prefix('!').unwrap_or(rest);
+    rest = rest.strip_prefix('!').unwrap_or(rest);
 
     // Required ": " followed by a non-empty subject.
-    matches!(rest.strip_prefix(':'), Some(subject) if !subject.trim().is_empty())
+    let subject = rest.strip_prefix(": ")?;
+    if subject.trim().is_empty() {
+        return None;
+    }
+    Some(line.len() - subject.len())
+}
+
+fn is_commit_line(line: &str) -> bool {
+    subject_start(line).is_some()
+}
+
+/// `✨ feat: x` or `:sparkles: feat: x` → `feat: ✨ x` when the rest of the
+/// line is a valid header. `None` when the line has no such prefix.
+fn relocate_leading_emoji(line: &str) -> Option<String> {
+    let t = line.trim_start();
+    let (prefix, rest) = if let Some(after) = t.strip_prefix(':') {
+        let end = after.find(':')?;
+        let code = &after[..end];
+        if code.is_empty()
+            || !code
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '+' | '-'))
+        {
+            return None;
+        }
+        (&t[..end + 2], &t[end + 2..])
+    } else {
+        let idx = t.find(|c: char| c.is_ascii_alphabetic())?;
+        let prefix = &t[..idx];
+        if prefix.trim().is_empty() || prefix.chars().any(|c| c.is_ascii_alphanumeric()) {
+            return None;
+        }
+        (prefix, &t[idx..])
+    };
+    let rest = rest.trim_start();
+    let at = subject_start(rest)?;
+    Some(format!("{}{} {}", &rest[..at], prefix.trim(), &rest[at..]))
+}
+
+/// Clean the raw model output and apply the `one_line` setting.
+pub fn finalize_message(raw: &str, config: &Config) -> String {
+    let message = clean_message(raw);
+    if config.one_line {
+        message
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_string()
+    } else {
+        message
+    }
 }
 
 pub fn is_conventional_commit_message(message: &str) -> bool {
     message.lines().next().map(is_commit_line).unwrap_or(false)
 }
 
-/// Conventional commits cap the subject at 72 characters. Counted in `chars`,
-/// not bytes, so emoji and non-English subjects are measured correctly.
+/// Conventional commits cap the header line at 72 characters. Counted in
+/// `chars`, not bytes, so emoji and non-English subjects are measured correctly.
 ///
 /// Advisory only: an over-long subject is still a usable commit message, so
 /// callers warn rather than fail.
@@ -459,8 +545,8 @@ mod tests {
         );
         assert!(prompt.contains("imperative"), "Should mention 'imperative'");
         assert!(
-            prompt.contains("max 72 chars"),
-            "Should mention 'max 72 chars'"
+            prompt.contains("at most 72 characters"),
+            "Should mention the 72-character header limit"
         );
     }
 
@@ -806,6 +892,7 @@ mod tests {
             "fix(: nonsense",      // empty scope
             "fix:",                // no subject
             "fix:   ",             // whitespace-only subject
+            "fix:foo",             // no space after the colon
             "fixture: not a type", // type must match exactly
             "update the readme",   // no type at all
             "",
@@ -900,5 +987,90 @@ mod tests {
         // grammar: emoji after ": " parses, emoji before the type does not.
         assert!(is_commit_line("feat: ✨ add sparkles"));
         assert!(!is_commit_line("✨ feat: add sparkles"));
+    }
+
+    #[test]
+    fn trailing_commentary_after_a_fenced_reply_is_dropped() {
+        let raw =
+            "Here is the message:\n```\nfeat: x\n```\n\n(Note: I used feat because it adds x.)";
+        assert_eq!(clean_message(raw), "feat: x");
+        let raw = "feat: x\n```\nNote: chosen because...";
+        assert_eq!(clean_message(raw), "feat: x");
+    }
+
+    #[test]
+    fn body_after_a_fence_is_kept_when_not_commentary() {
+        let raw = "```\nfeat: x\n\n- add x\n- wire y\n```";
+        assert_eq!(clean_message(raw), "feat: x\n\n- add x\n- wire y");
+    }
+
+    #[test]
+    fn stray_closer_mentioned_in_the_header_is_prose() {
+        let raw = "fix(prompt): keep text after a stray </think> closer";
+        assert_eq!(clean_message(raw), raw);
+        let raw = "feat: x\n\n- strip a stray </think> tag from output";
+        assert_eq!(clean_message(raw), raw);
+    }
+
+    #[test]
+    fn stray_closer_before_an_inline_header_is_reasoning() {
+        let raw = "reasoning tail</think>fix: real subject";
+        assert_eq!(clean_message(raw), "fix: real subject");
+    }
+
+    #[test]
+    fn leading_emoji_is_moved_after_the_type() {
+        assert_eq!(
+            clean_message("✨ feat: add sparkles"),
+            "feat: ✨ add sparkles"
+        );
+        assert_eq!(
+            clean_message(":bug: fix(parser): handle eof"),
+            "fix(parser): :bug: handle eof"
+        );
+        assert_eq!(
+            clean_message("🎉 feat(api)!: drop v1\n\n- remove routes"),
+            "feat(api)!: 🎉 drop v1\n\n- remove routes"
+        );
+        // Not a header after the prefix: untouched.
+        assert_eq!(
+            clean_message("✨ sparkles everywhere"),
+            "✨ sparkles everywhere"
+        );
+    }
+
+    #[test]
+    fn non_ascii_lines_do_not_panic_the_grammar() {
+        assert!(!is_commit_line("日本語のテスト"));
+        assert!(!is_commit_line("é"));
+        assert!(is_commit_line("feat: 日本語"));
+    }
+
+    #[test]
+    fn one_line_setting_keeps_only_the_header() {
+        let config = Config {
+            one_line: true,
+            ..Config::default()
+        };
+        assert_eq!(finalize_message("feat: x\n\n- a\n- b", &config), "feat: x");
+        assert_eq!(
+            finalize_message("feat: x\n\n- a", &Config::default()),
+            "feat: x\n\n- a"
+        );
+    }
+
+    #[test]
+    fn both_prompts_share_the_header_and_emoji_rules() {
+        let config = Config {
+            emoji: true,
+            ..Config::default()
+        };
+        let system = build_system_prompt(&config, None);
+        let trailing = build_trailing_instruction(&config, None);
+        for text in [&system, &trailing] {
+            assert!(text.contains(HEADER_RULE), "{text}");
+            assert!(text.contains(EMOJI_RULE), "{text}");
+        }
+        assert!(system.contains("(withheld)"));
     }
 }
