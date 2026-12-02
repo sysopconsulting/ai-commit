@@ -416,7 +416,7 @@ pub fn display(cfg: &Config) -> String {
         ("show_diff", cfg.show_diff.to_string()),
     ];
     rows.iter()
-        .map(|(k, v)| format!("{k:<17}= {v}"))
+        .map(|(k, v)| format!("{k:<18}= {v}"))
         .collect::<Vec<_>>()
         .join("\n")
 }
