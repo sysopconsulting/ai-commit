@@ -259,23 +259,43 @@ pub fn validate_url(url: &str) -> Result<()> {
     }
 }
 
-fn read_table(path: &Path) -> Result<toml::Table> {
+/// The config file as an editable document, so `config set`/`unset` keep the
+/// user's comments and layout.
+fn read_doc(path: &Path) -> Result<toml_edit::DocumentMut> {
     if !path.exists() {
-        return Ok(toml::Table::new());
+        return Ok(toml_edit::DocumentMut::new());
     }
     let existing = std::fs::read_to_string(path)
         .with_context(|| format!("Failed to read config file: {}", path.display()))?;
-    if existing.trim().is_empty() {
-        return Ok(toml::Table::new());
-    }
-    toml::from_str(&existing)
+    existing
+        .parse::<toml_edit::DocumentMut>()
         .with_context(|| format!("Invalid TOML in config file: {}", path.display()))
 }
 
-/// Validate the table as a config, then write it atomically with owner-only
-/// permissions (the file may hold an API key).
-fn write_table(path: &Path, table: &toml::Table) -> Result<()> {
-    let output = toml::to_string_pretty(table).context("Failed to serialize config to TOML")?;
+fn to_item(parsed: toml::Value) -> toml_edit::Item {
+    use toml_edit::value;
+    match parsed {
+        toml::Value::String(s) => value(s),
+        toml::Value::Integer(i) => value(i),
+        toml::Value::Float(f) => value(f),
+        toml::Value::Boolean(b) => value(b),
+        toml::Value::Array(items) => {
+            let mut array = toml_edit::Array::new();
+            for item in items {
+                if let toml::Value::String(s) = item {
+                    array.push(s);
+                }
+            }
+            value(array)
+        }
+        other => value(other.to_string()),
+    }
+}
+
+/// Validate the document as a config, then write it atomically with
+/// owner-only permissions (the file may hold an API key).
+fn write_doc(path: &Path, doc: &toml_edit::DocumentMut) -> Result<()> {
+    let output = doc.to_string();
     let cfg: Config = toml::from_str(&output).context("Invalid config value")?;
     validate(cfg)?;
 
@@ -302,30 +322,30 @@ pub fn set_value(path: &Path, key: &str, raw: &str) -> Result<Option<String>> {
         bail!("unknown config key: {key}. Known keys: {}", known_keys());
     };
     let value = parse_value(kind, raw).with_context(|| format!("invalid value for {key}"))?;
-    let mut table = read_table(path)?;
+    let mut doc = read_doc(path)?;
     let mut note = None;
 
     if key == "provider" {
-        let old_provider = table
+        let old_provider = doc
             .get("provider")
             .and_then(|v| v.as_str())
             .unwrap_or("ollama")
             .to_string();
         let new_provider = value.as_str().unwrap_or_default();
-        let stored_url = table.get("api_url").and_then(|v| v.as_str());
+        let stored_url = doc.get("api_url").and_then(|v| v.as_str());
         if new_provider != old_provider
             && let (Some(url), Some(default)) = (stored_url, default_api_url(&old_provider))
             && url.trim_end_matches('/') == default
         {
-            table.remove("api_url");
+            doc.remove("api_url");
             note = Some(format!(
                 "removed api_url (it was the {old_provider} default, {default})"
             ));
         }
     }
 
-    table.insert(key.to_string(), value);
-    write_table(path, &table)?;
+    doc[key] = to_item(value);
+    write_doc(path, &doc)?;
     Ok(note)
 }
 
@@ -338,10 +358,10 @@ pub fn unset_value(path: &Path, key: &str) -> Result<bool> {
     if !path.exists() {
         return Ok(false);
     }
-    let mut table = read_table(path)?;
-    let present = table.remove(key).is_some();
+    let mut doc = read_doc(path)?;
+    let present = doc.remove(key).is_some();
     if present {
-        write_table(path, &table)?;
+        write_doc(path, &doc)?;
     }
     Ok(present)
 }
@@ -750,5 +770,24 @@ mod tests {
         let table = toml::Table::try_from(Config::default()).unwrap();
         let back: Config = table.try_into().unwrap();
         assert_eq!(back, Config::default());
+    }
+
+    #[test]
+    fn set_and_unset_keep_comments() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "# my acm settings\nmodel = \"x\"\n\n# local server\napi_url = \"http://gpu:11434\"\n",
+        )
+        .unwrap();
+        set_value(&path, "emoji", "true").unwrap();
+        set_value(&path, "model", "y").unwrap();
+        unset_value(&path, "api_url").unwrap();
+        let content = std::fs::read_to_string(&path).unwrap();
+        assert!(content.contains("# my acm settings"), "{content}");
+        assert!(content.contains("model = \"y\""), "{content}");
+        assert!(content.contains("emoji = true"), "{content}");
+        assert!(!content.contains("api_url"), "{content}");
     }
 }
